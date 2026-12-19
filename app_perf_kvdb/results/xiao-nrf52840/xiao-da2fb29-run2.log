@@ -1,0 +1,32 @@
+[00:00:00.291,381] <inf> udc_nrf: Preinit
+*** Booting Zephyr OS build 4a405846193f ***
+[00:00:00.294,738] <inf> udc_nrf: Initialized
+[00:00:00.295,867] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.295,898] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.298,950] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.476,684] <inf> udc_nrf: Reset
+[00:00:00.476,745] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.580,902] <inf> udc_nrf: Reset
+kvdb perf 1.2.0  (N_KEYS=768  VAL_LEN=16  STRIDE=4  val=24 B  layout=inline)
+[00:00:01.560,302] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+FRESH_START: formatting store
+[00:00:02.257,843] <inf> rootreg: virgin store — registry bootstrapped at id 1
+mount+open   :            912 ms
+map geometry : depth 2, fanout 16, 256 buckets, entry limit 1020 B
+state: empty store -> initial population
+bench maint    :    0 ops in      1 ms  ->     0.000 ops/s  (      0 us/op)
+bench populate :  770 ops in   9131 ms  ->    84.328 ops/s  (  11858 us/op)
+bench verify   :  769 ops in   7869 ms  ->    97.725 ops/s  (  10232 us/op)
+VERIFY PASS (gen 1)
+bench count    :    1 ops in   1001 ms  ->     0.999 ops/s  (1001000 us/op)
+COUNT PASS (gen 1): 770 keys
+bench walk     :  771 ops in   8914 ms  ->    86.493 ops/s  (  11561 us/op)
+WALK PASS (gen 1): 770 entries, each exactly once
+bench modify   :  196 ops in   3439 ms  ->    56.993 ops/s  (  17545 us/op)
+bench reverify :  769 ops in   8893 ms  ->    86.472 ops/s  (  11564 us/op)
+VERIFY PASS (gen 2)
+bench recount  :    1 ops in   1178 ms  ->     0.848 ops/s  (1178000 us/op)
+COUNT PASS (gen 2): 769 keys
+bench rewalk   :  770 ops in  10069 ms  ->    76.472 ops/s  (  13076 us/op)
+WALK PASS (gen 2): 769 entries, each exactly once
+done — store at gen 2; rerun to verify persistence

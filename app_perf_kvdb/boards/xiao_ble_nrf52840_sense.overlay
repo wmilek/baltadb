@@ -1,0 +1,19 @@
+/*
+ * Same partition move as the demo app: run the benchmark against the on-board
+ * P25Q16H QSPI NOR (2 MB, 64 KB sectors) so the numbers reflect real flash.
+ */
+
+/delete-node/ &storage_partition;
+
+&p25q16h {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		storage_partition: partition@0 {
+			label = "storage";
+			reg = <0x00000000 0x00200000>;
+		};
+	};
+};
