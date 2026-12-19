@@ -176,6 +176,12 @@ jobs:
           west build -p always -b nrf52840dk/nrf52840 -d build/nrf52_persondb \
             key_value_db/app_cbor_persondb
 
+      # A 2 MiB store and a USB console: neither DK build covers them.
+      - name: Build app_cbor_persondb — benchmark frontend (XIAO nRF52840)
+        run: |
+          west build -p always -b xiao_ble/nrf52840/sense -d build/xiao_persondb \
+            key_value_db/app_cbor_persondb
+
       - name: Build app_cbor_persondb — shell frontend (ARM)
         run: |
           west build -p always -b nrf5340dk/nrf5340/cpuapp -d build/nrf_persondb_shell \

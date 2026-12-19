@@ -1,0 +1,19 @@
+/*
+ * The store lives on the XIAO's external P25Q16H (2 MiB, QSPI), in 64 KB
+ * sectors like the DKs'. A quarter of their capacity: 32 blocks, not 128.
+ */
+
+/delete-node/ &storage_partition;
+
+&p25q16h {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		storage_partition: partition@0 {
+			label = "storage";
+			reg = <0x00000000 0x00200000>;
+		};
+	};
+};

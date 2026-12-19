@@ -1,0 +1,28 @@
+[00:00:00.290,039] <inf> udc_nrf: Preinit
+*** Booting Zephyr OS build 4a405846193f ***
+[00:00:00.293,395] <inf> udc_nrf: Initialized
+[00:00:00.294,525] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.294,555] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.297,607] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.682,128] <inf> udc_nrf: Reset
+[00:00:00.682,189] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.786,285] <inf> udc_nrf: Reset
+model-container perf 1.1.0  (N_KEYS=10  N_NODES=10  N_GET=100  N_OVW=50  VAL_LEN=24)
+[00:00:01.676,025] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+bench maint         :    6 ops in     165 ms  ->   36.363 ops/s  (    27500 us/op)
+bench map.insert    :   10 ops in     672 ms  ->   14.880 ops/s  (    67200 us/op)
+bench map.get       :  100 ops in     356 ms  ->  280.898 ops/s  (     3560 us/op)
+bench map.overwrite :   50 ops in    1858 ms  ->   26.910 ops/s  (    37160 us/op)
+bench map.remove    :   10 ops in     528 ms  ->   18.939 ops/s  (    52800 us/op)
+bench map.cleanup   :    1 ops in      36 ms  ->   27.777 ops/s  (    36000 us/op)
+map.get checksum: 0xac6a5f02
+live blobs after map: 1 (expect 1 — the empty registry alone)
+bench list.insert   :   10 ops in     277 ms  ->   36.101 ops/s  (    27700 us/op)
+bench list.get      :  100 ops in     305 ms  ->  327.868 ops/s  (     3050 us/op)
+bench list.overwrite:   50 ops in     509 ms  ->   98.231 ops/s  (    10180 us/op)
+bench list.next     :  100 ops in     134 ms  ->  746.268 ops/s  (     1340 us/op)
+bench list.prev     :  100 ops in     520 ms  ->  192.307 ops/s  (     5200 us/op)
+bench list.remove   :   10 ops in     376 ms  ->   26.595 ops/s  (    37600 us/op)
+bench list.cleanup  :    1 ops in      21 ms  ->   47.619 ops/s  (    21000 us/op)
+list.get checksum: 0xac6a5f02
+live blobs at end: 1 (expect 1 — the empty registry alone)

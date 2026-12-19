@@ -147,6 +147,56 @@ So on the default backend the "one-minute steady-state test" is a
 ~13-second test rather than a ~6-second one — still far from the minute the
 `N_KEYS` help text assumes.
 
+## XIAO nRF52840 Sense, 2 MiB (`da2fb29`)
+
+The first board figures in this file for v1.2.0 and its `count` and `walk`
+phases.
+
+- **Board:** Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840/sense`, Cortex-M4F
+  at 64 MHz, 256 KB RAM). Store on its external P25Q16H QSPI NOR: 2 MiB, 64 KB
+  blocks, 4 B writes. On UBI that is 32 PEBs and 22 blob_db buckets, against
+  128 and 118 on the DKs.
+- **Firmware:** `da2fb29` (main, format major 5), zephyr-ubi `v0.1.3`, Zephyr
+  `4a405846193f`, SDK 1.0.1, plus this app's
+  `boards/xiao_ble_nrf52840_sense.{conf,overlay}`. Bench-local only: a module
+  that resets into the bootloader on a 1200-baud touch and holds `main()`
+  until the USB console is open.
+- **Config:** `N_KEYS = 768`, `VAL_LEN = 16`, inline values, two-level `kvhash`,
+  `FRESH_START` in both runs. Neither run is the steady-state rerun of the
+  tables above.
+- **Logs:** `results/xiao-nrf52840/xiao-da2fb29-run{1,2}.log`.
+
+| phase | ops | run 1 | run 2 |
+|---|--:|--:|--:|
+| mount+open (includes the format) | — | 385 ms | 912 ms |
+| populate | 770 | 11.85 ms/op | 11.86 ms/op |
+| verify | 769 | 10.24 ms/op | 10.23 ms/op |
+| count (whole map) | 1 | 996 ms | 1 001 ms |
+| walk | 771 | 11.56 ms/op | 11.56 ms/op |
+| modify | 196 | 17.53 ms/op | 17.55 ms/op |
+| reverify | 769 | 11.58 ms/op | 11.56 ms/op |
+| recount (whole map) | 1 | 1 174 ms | 1 178 ms |
+| rewalk | 770 | 13.08 ms/op | 13.08 ms/op |
+
+Every `VERIFY`, `COUNT` and `WALK` check passes in both runs. All phases agree
+within 1 % except `mount+open`, which depends on what the format finds: run 1
+followed a format of the store, run 2 found run 1's data.
+
+`count` reads the whole map in about the time of 97 gets.
+
+Run 1 logs one `<wrn>`: this app raises the store's payload cap from 256 to
+1024, after which a build with the smaller cap refuses the store.
+
+### Reproducing
+
+```
+west build -p always -b xiao_ble/nrf52840/sense app_perf_kvdb \
+    -- -DCONFIG_APP_PERF_KVDB_FRESH_START=y
+```
+
+The board has no debug probe: double-tap reset and copy `zephyr.uf2` to the
+drive that appears. The console is the board's own USB CDC ACM port.
+
 ## On the two-level `kvhash`
 
 `kvhash` gained a second bucket level (`doc/proposals/2026-08-20-kvhash-second-level.md`).
