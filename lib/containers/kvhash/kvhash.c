@@ -54,9 +54,10 @@
  * reaches 0x8000. v2 maps stay readable and writable by this code but are
  * never spilled: their version byte still tells v2 firmware it may parse them.
  *
- * Concurrency. Single-threaded, per the blob_db v1 contract: two file-scope
- * scratch buffers are reused across calls, so the caller must serialize. Two
- * levels do not need a third buffer — the top directory is consumed to find
+ * Concurrency. Single-threaded, per the blob_db v1 contract: the two
+ * payload-sized buffers are the containers' shared scratch
+ * (container_scratch.h), so the caller must serialize. Two levels do not
+ * need a third buffer — the top directory is consumed to find
  * the sub-map root and then dir_buf is reused for the leaf.
  */
 
@@ -69,6 +70,8 @@
 
 #include <app/lib/blob_db.h>
 #include <app/lib/containers/kvhash.h>
+
+#include "container_scratch.h"
 
 LOG_MODULE_REGISTER(kvhash, CONFIG_BLOB_CONTAINER_KVHASH_LOG_LEVEL);
 
@@ -160,11 +163,11 @@ void kvhash_set_inline_max(size_t key_max, size_t val_max)
 	val_inline_max = MIN(val_max, (size_t)ENT_LEN_MASK);
 }
 
-/* Reused across calls (single-threaded contract). One holds the directory
- * currently being walked, the other the packed bucket being read/rewritten.
- * Word-aligned like blob_db's own buffers (see g_bbuf in blob_db.c). */
-static uint8_t __aligned(4) dir_buf[MAX_PAYLOAD];
-static uint8_t __aligned(4) bkt_buf[MAX_PAYLOAD];
+/* The L2 containers' shared scratch (container_scratch.h): valid only within
+ * one call. One holds the directory currently being walked, the other the
+ * packed bucket being read/rewritten. */
+#define dir_buf (container_scratch.a)
+#define bkt_buf (container_scratch.b)
 
 /* Host-order packed accessors — the store is read back on the same CPU that
  * wrote it, matching blob_db's own convention. */

@@ -151,9 +151,10 @@ resumes where the last attempt stopped.
 2. Typed root — `'CSEQ'` magic and version.
 3. One commit point per mutation — §5.
 4. O(1) RAM — no handle state; every op starts from the root.
-5. Bounded memory — two payload-sized file-scope buffers (root, one leaf);
-   no recursion.
-6. Resumable destruction — §6.
+5. Bounded stack — a few locals; no recursion.
+6. Shared working memory — the root and one leaf are held in the two
+   buffers all L2 containers share; seq has no buffer of its own.
+7. Resumable destruction — §6.
 
 ## 8. Open items
 

@@ -44,8 +44,9 @@
  *     truncate), the gap is cleared first, so such residue can never become
  *     visible; and a set at its own index reuses it.
  *
- * Concurrency. Single-threaded, per the blob_db v1 contract: two file-scope
- * scratch buffers are reused across calls, so the caller must serialize.
+ * Concurrency. Single-threaded, per the blob_db v1 contract: the two
+ * payload-sized buffers are the containers' shared scratch
+ * (container_scratch.h), so the caller must serialize.
  */
 
 #include <errno.h>
@@ -57,6 +58,8 @@
 
 #include <app/lib/blob_db.h>
 #include <app/lib/containers/seq.h>
+
+#include "container_scratch.h"
 
 LOG_MODULE_REGISTER(seq, CONFIG_BLOB_CONTAINER_SEQ_LOG_LEVEL);
 
@@ -130,10 +133,10 @@ static int release(uint64_t id)
 	return rc == -ENOENT ? 0 : rc;
 }
 
-/* Reused across calls (single-threaded contract): the root currently being
- * worked on, and one leaf. Word-aligned like blob_db's own buffers. */
-static uint8_t __aligned(4) root_buf[MAX_PAYLOAD];
-static uint8_t __aligned(4) leaf_buf[MAX_PAYLOAD];
+/* The L2 containers' shared scratch (container_scratch.h): valid only within
+ * one call. The root currently being worked on, and one leaf. */
+#define root_buf (container_scratch.a)
+#define leaf_buf (container_scratch.b)
 
 /* Host-order packed accessors, as in kvhash and blob_db. */
 static inline uint16_t get_u16(const uint8_t *p)

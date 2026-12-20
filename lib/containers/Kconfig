@@ -4,6 +4,15 @@
 menu "Containers (L2)"
 	depends on BLOB_DB
 
+config BLOB_CONTAINERS_SCRATCH
+	bool
+	help
+	  Working memory shared by every L2 container: two payload-sized
+	  buffers (2 x BLOB_DB_MAX_PAYLOAD_LEN of .bss), paid once for the
+	  layer however many containers are linked in. Selected by each
+	  container that uses it. Rules of use:
+	  lib/containers/scratch/container_scratch.h.
+
 config BLOB_CONTAINERS_INTENT
 	bool "Shared intent helper (named new[] / del[] ids)"
 	help
@@ -15,6 +24,7 @@ config BLOB_CONTAINERS_INTENT
 config BLOB_CONTAINER_LOGRING
 	bool "logring — bounded per-entry log container"
 	select ENTROPY_GENERATOR
+	select BLOB_CONTAINERS_SCRATCH
 	help
 	  A log-specialized container: a forward-linked chain of per-entry
 	  i-nodes with pre-reserved ids, so an append writes one new blob and
@@ -49,6 +59,7 @@ endif
 
 config BLOB_CONTAINER_SEQ
 	bool "seq — sparse indexed array container"
+	select BLOB_CONTAINERS_SCRATCH
 	help
 	  Sequence shape (seq_ops): a fixed-capacity array of slots, each
 	  empty or holding one element blob, addressed by index — slot tables,
@@ -78,6 +89,7 @@ config BLOB_CONTAINER_KVLIST
 
 config BLOB_CONTAINER_KVHASH
 	bool "kvhash — O(1) map container"
+	select BLOB_CONTAINERS_SCRATCH
 	help
 	  Map shape (map_ops) backed by a directory of hash buckets, each bucket
 	  a packed pair-list blob. Lookups are O(load factor). The geometry —

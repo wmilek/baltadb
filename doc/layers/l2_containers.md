@@ -377,7 +377,13 @@ Every implementation must uphold (checklist for reviews and tests):
 4. **O(1) steady-state RAM** — no per-element RAM, no caches (P3).
 5. **Bounded stack** — ≤ 4 KB transient, plus O(depth) ids for `kvtree`;
    stack buffers preferred over heap (P2).
-6. **Resumable destruction** — the root outlives every node it owns, so an
+6. **Shared working memory** — a payload-sized buffer comes from the layer's
+   shared scratch (two buffers, `lib/containers/scratch/container_scratch.h`),
+   never from a container's own static or stack array, so the layer's RAM is
+   2 × `BLOB_DB_MAX_PAYLOAD_LEN` however many containers are linked in. The
+   scratch holds nothing between calls, and a container never calls another
+   container while it uses it.
+7. **Resumable destruction** — the root outlives every node it owns, so an
    interrupted `destroy` re-derives its work from the root; the operation is
    idempotent and may be repeated after a crash (§2.4).
 
