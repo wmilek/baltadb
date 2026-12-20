@@ -18,8 +18,10 @@ id and the iterate() set are checked against what was acknowledged.
 
 The store has n0 = 3 homes with q = 2 sub-buckets each, 3 hosts, 24 ids and
 LEBs of `cap` slots. Operations: update (index-taught or walk-cursor append),
-delete, get, forgetting a LEB in the slot index, and moving a random
-sub-bucket to a random host or back home.
+delete, get, forgetting a LEB in the slot index, moving a random sub-bucket
+to a random host or back home, and (in the batch variants) a batch of 2-3
+moves out of their homes made under one lock with the home commits
+deferred to the end of the batch.
 
 Each variant switches one rule of the proposal off or changes one
 interaction, to show which failure each rule prevents.
@@ -28,10 +30,14 @@ Not modelled: torn bytes inside a primitive, UBI damage and reverts, grow,
 shrink, erase_all, large-payload segments, byte sizes (a LEB holds `cap`
 slots of any size).
 
-    python3 doc/proposals/resize/crash_model.py                    # 300 seeds
-    python3 doc/proposals/resize/crash_model.py --cap 10 --cut-window 8 \\
-            --no-enospc-reset                                      # wider cuts
+    python3 doc/proposals/resize/crash_model.py --seeds 1000       # narrow
+    python3 doc/proposals/resize/crash_model.py --seeds 1000 --cap 10 \\
+            --cut-window 8 --no-enospc-reset                       # wide
     python3 doc/proposals/resize/crash_model.py -v no_step1        # traces
+
+The rare failures (index_over_every_LEB+clock fails 2 seeds in 1 000 in the
+narrow configuration) need about 1 000 seeds to show; with fewer seeds such
+a variant can report no violation, which is flagged UNEXPECTED.
 
 Pure Python, standard library only.
 """
@@ -60,6 +66,7 @@ class Store:
         self.ids = list(range(1, ids + 1))
         self.prims = 0
         self.crash_at = None
+        self.pending = {}  # batch: id -> LEB holding its uncommitted copy
         self.sidx_reset()
 
     # ---- primitives ---------------------------------------------------------
@@ -211,21 +218,44 @@ class Store:
         s = self.leb[L]['slots'][k]
         return (None if s[1] == 'T' else self.value_at(L, k, i)), k
 
+    def cell_at_home(self, i):
+        """The offset of a valid index cell of i at its home, or None."""
+        h = i % self.n0
+        if self.on(h) and self.cursor.get(h) and i in self.cells:
+            off = self.cells[i]
+            sl = self.leb[h]['slots']
+            if off < self.cursor[h] - 1 and off < len(sl) and sl[off][0] == i:
+                return off
+        return None
+
     def get(self, i, learn=True):
         if self.v.get('fastpath'):
             # an index hit at the home skips reading the home's table
-            h = i % self.n0
-            if self.on(h) and self.cursor.get(h) and i in self.cells:
-                off = self.cells[i]
+            off = self.cell_at_home(i)
+            if off is not None:
+                h = i % self.n0
                 sl = self.leb[h]['slots']
-                if off < self.cursor[h] - 1 and off < len(sl) and \
-                        sl[off][0] == i:
-                    return None if sl[off][1] == 'T' \
-                        else self.value_at(h, off, i)
+                return None if sl[off][1] == 'T' \
+                    else self.value_at(h, off, i)
         return self.get_at(self.loc(i), i, learn=learn)[0]
+
+    def wloc(self, i):
+        """Where a write of i goes. 'fastpath': an index cell at the home
+        stands for the table (the id is at home). 'cursor_shortcut': a known
+        index cursor of the home stands for its header, as
+        read_bucket_hdr()/bucket_cursor() let it today, so the table is
+        never read."""
+        h = i % self.n0
+        if self.v.get('cursor_shortcut') and self.on(h) and self.cursor.get(h):
+            return h
+        if self.v.get('fastpath') and self.cell_at_home(i) is not None:
+            return h
+        return self.loc(i)
 
     def keeps(self, L, i):
         """What a compaction of L keeps (before 'newest slot, no tombstone')."""
+        if self.v.get('batch') == 'keep' and self.pending.get(i) == L:
+            return True                      # an uncommitted copy of a batch
         rule = self.v.get('home_rule')
         if rule is None or L >= self.n0:
             return self.owned(L, i)          # the generic rule
@@ -267,7 +297,7 @@ class Store:
         return len(self.leb[L]['slots']) < self.cap
 
     def update(self, i, val):
-        L = self.loc(i)
+        L = self.wloc(i)
         self.ensure(L)
         cur, k = self.get_at(L, i)
         if self.v.get('delta') and cur is not None and \
@@ -282,7 +312,7 @@ class Store:
     def update_walk(self, i, val):
         """An append whose cursor comes from a walk that does not teach the
         index (index_commit(), seg_write_chunk(), seg_release_one())."""
-        L = self.loc(i)
+        L = self.wloc(i)
         self.ensure(L)
         if not self.room(L):
             raise Bad('ENOSPC')
@@ -290,7 +320,7 @@ class Store:
         self.truth[i] = val
 
     def delete(self, i):
-        L = self.loc(i)
+        L = self.wloc(i)
         cur, _ = self.get_at(L, i)
         if cur is None:
             return
@@ -349,6 +379,48 @@ class Store:
             img += copies
         self.p_replace(h, newt, img)
 
+    def batch(self, moves):
+        """Moves out of their homes under one lock, home commits deferred to
+        the end: steps 1 and 2 of every move, then one rewrite per home.
+        batch='keep': every compaction keeps the uncommitted copies (the
+        pending (h, u) -> B set held in RAM); 'drop': it does not."""
+        staged = {}
+        try:
+            for (h, u), B in moves:
+                ids = self.sub_ids(h, u)
+                A = self.loc(ids[0])
+                if A == B or B == h:
+                    continue
+                insub = set(ids)
+                copies = []
+                for i in ids:
+                    val, k = self.get_at(A, i, use_index=False)
+                    if val is not None:
+                        copies.append((i, 'F', val))
+                self.ensure(B)
+                if any(s[0] in insub for s in self.leb[B]['slots']):
+                    self.compact(B)
+                for c in copies:
+                    if not self.room(B, keep=lambda i: i in insub):
+                        raise Bad('ENOSPC in move')
+                    self.p_append(B, c)
+                    self.pending[c[0]] = B
+                staged.setdefault(h, []).append((u, B, insub))
+            for h, lst in staged.items():
+                t = list(self.table(h) or [None] * self.q)
+                gone = set()
+                for u, B, insub in lst:
+                    t[u] = B
+                    gone |= insub
+                newt = t if any(x is not None for x in t) else None
+                img = self.live_image(h) if self.leb[h]['valid'] else []
+                img = [s for s in img if s[0] not in gone]
+                self.p_replace(h, newt, img)
+                for i in gone:
+                    self.pending.pop(i, None)
+        finally:
+            self.pending = {}
+
     # ---- checks ---------------------------------------------------------------
     def iterate(self):
         out = {}
@@ -377,15 +449,20 @@ class Store:
 
 
 def run(v, seed, args, steps=400):
+    """Returns (ok, ops done, message, log, stats)."""
     rng = random.Random(seed)
     s = Store(v, cap=args.cap, hosts=args.hosts)
     hosts = list(range(s.n0, s.n_store))
     log = []
     nextval = 100
+    st = dict(ops=0, armed=0, cut=0, updates=0, enospc=0)
     for _ in range(steps):
         r = rng.random()
+        st['ops'] += 1
         if rng.random() < 0.15:
             s.crash_at = s.prims + 1 + rng.randrange(args.cut_window)
+            st['armed'] += 1
+        st['updates'] += r < 0.40
         try:
             if r < 0.30:
                 i = rng.choice(s.ids)
@@ -409,6 +486,15 @@ def run(v, seed, args, steps=400):
                 L = rng.randrange(s.n_store)
                 log.append(('index_forget', L))
                 s.sidx_forget(L)
+            elif v.get('batch') and rng.random() < 0.5:
+                subs = rng.sample([(h, u) for h in range(s.n0)
+                                   for u in range(s.q)], rng.choice((2, 3)))
+                pool = list(range(s.n_store)) if v.get('homes_host') else hosts
+                one = rng.choice(pool) if rng.random() < 0.5 else None
+                moves = [((h, u), one if one is not None else rng.choice(pool))
+                         for h, u in subs]
+                log.append(('batch', moves))
+                s.batch(moves)
             else:
                 h = rng.randrange(s.n0)
                 u = rng.randrange(s.q)
@@ -417,6 +503,7 @@ def run(v, seed, args, steps=400):
                 log.append(('move', (h, u), B))
                 s.move(h, u, B)
         except Crash:
+            st['cut'] += 1
             doubt = rng.random() < 0.5
             log.append(('CUT', 'mount with doubt scan' if doubt else 'mount'))
             s.crash_at = None
@@ -430,8 +517,9 @@ def run(v, seed, args, steps=400):
                             s.sidx_note(L, sl[0], off, sl[1] == 'T')
         except Bad as e:
             if 'ENOSPC' not in str(e):
-                return False, len(log), str(e), log
+                return False, len(log), str(e), log, st
             log.append(('ENOSPC',))
+            st['enospc'] += r < 0.40
             s.crash_at = None
             if not args.no_enospc_reset:
                 s.sidx_reset()
@@ -440,8 +528,8 @@ def run(v, seed, args, steps=400):
         try:
             s.check('after %s' % (log[-1],))
         except Bad as e:
-            return False, len(log), str(e), log
-    return True, len(log), '', log
+            return False, len(log), str(e), log, st
+    return True, len(log), '', log, st
 
 
 # Variants. 'expect' says what the proposal claims: no violation for its own
@@ -474,6 +562,15 @@ VARIANTS = {
         (dict(homes_host=True, home_rule='own_only'), 'fail'),
     'homes_as_hosts+home_keeps_foreign':
         (dict(homes_host=True, home_rule='keep_foreign'), 'fail'),
+    # deferred commits (a batch of moves under one lock)
+    'batch+keep_pending':            (dict(batch='keep'), 'none'),
+    'batch+keep_pending+homes_as_hosts+delta+index_strict+fastpath':
+        (dict(batch='keep', homes_host=True, delta=True, sidx='homes_strict',
+              fastpath=True), 'none'),
+    'batch_without_keep_pending':    (dict(batch='drop'), 'fail'),
+    # the index cursor stands for the home header on the write path
+    'index_cursor_skips_table':
+        (dict(sidx='homes_strict', cursor_shortcut=True), 'fail'),
 }
 
 
@@ -496,27 +593,43 @@ def main():
           % (args.seeds, args.cap, args.hosts, args.cut_window,
              'keeps' if args.no_enospc_reset else 'resets'))
     surprises = 0
+    tot = dict(ops=0, armed=0, cut=0, updates=0, enospc=0)
     for name, (v, expect) in VARIANTS.items():
         if args.variants and name not in args.variants:
             continue
         fails = []
         for seed in range(args.seeds):
-            ok, step, msg, log = run(v, seed, args)
+            ok, step, msg, log, st = run(v, seed, args)
             if not ok:
                 fails.append((step, seed, msg, log))
+            elif expect == 'none':
+                for k in tot:
+                    tot[k] += st[k]
         if not fails:
             line = 'no violation'
-            surprises += expect == 'fail'
+            bad = expect == 'fail'
         else:
             step, seed, msg, log = min(fails)
             line = '%d/%d fail; shortest: seed %d, %s' % (
                 len(fails), args.seeds, seed, msg)
-            surprises += expect == 'none'
-        print('%-42s expect %-4s  %s' % (name, expect, line))
+            bad = expect == 'none'
+        surprises += bad
+        print('%-42s expect %-4s  %s%s' % (name, expect, line,
+                                           '  UNEXPECTED' if bad else ''))
         if fails and args.v:
             for e in log[-12:]:
                 print('        ', e)
         sys.stdout.flush()
+    if tot['ops']:
+        print('proposed-rule variants: a cut armed on '
+              '%.1f %% of operations, fired on %.1f %%; %.1f %% of updates '
+              'ended in -ENOSPC' % (100 * tot['armed'] / tot['ops'],
+                                    100 * tot['cut'] / tot['ops'],
+                                    100 * tot['enospc'] / max(1, tot['updates'])))
+    if surprises:
+        print('%d UNEXPECTED result(s); a rare failure (e.g. '
+              'index_over_every_LEB+clock, 2/1000) needs about 1 000 seeds'
+              % surprises)
     return 1 if surprises else 0
 
 

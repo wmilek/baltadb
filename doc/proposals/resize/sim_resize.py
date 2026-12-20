@@ -22,23 +22,29 @@ Model: blob_db's bucket log reduced to what decides capacity and write cost.
   of existing blobs. Experiment 4 adds deletes.
 - Payloads above the configured maximum (segments) are not modelled.
 
-"Full": the first time 10 of the last 1 000 writes have failed. That fires at
-a mean failure rate of roughly 0.4-1 %, before "1 % of writes fail", and the
-point varies from seed to seed. Every figure is a mean over seeds; "holds"
-and fills also carry the half-width of their 95 % interval.
+"Full": the first time 10 of the last 1 000 writes have failed. Experiment 0
+measures what that means. It probes the instantaneous failure rate (the
+share of the next ids, each with a fresh size, that the store as it is
+would refuse) on a grid of fills. It reports the rate at the stop, the fill
+at which the mean rate crosses 1 %, and the first refusal. The stop sits
+near a 1 % rate on 4 KB blocks. On 64 KB blocks a 1 000-write window spans
+several points of fill, so the stop fires after the 1 % point, by an amount
+that differs between mappings. Every figure is a mean over seeds; "holds" and fills also carry
+the half-width of their 95 % interval.
 
 Written bytes count what a resize or a move costs in flash writes: copies of
 moved data, the commit rewrite of each home whose redirect table changed, and
 the compactions that garbage left by a migration forces later. Ordinary
 appends are not counted.
 
-    python3 doc/proposals/resize/sim_resize.py            # 20 seeds, ~2 min on 4 cores
+    python3 doc/proposals/resize/sim_resize.py            # 20 seeds, several min on 4 cores
     python3 doc/proposals/resize/sim_resize.py --quick    # 2 seeds
 
 Pure Python, standard library only.
 """
 
 import argparse
+import copy
 import functools
 import heapq
 import math
@@ -110,12 +116,20 @@ WORKLOADS = {
                LogNormal(400, 1.0, 16384)),
 }
 
+# Only for experiment 0: the 4 KB mixed profile with its tail cut at 512 B.
+EXTRA_WORKLOADS = {
+    "4kmix512": ("4 KB blocks, mixed payloads cut at 512 B", 2038, CAP_4K,
+                 LogNormal(120, 1.0, 512)),
+}
+
 
 # --- the store ---------------------------------------------------------------
 
 class Store:
     def __init__(self, sch, n0, cap, size_of, seed):
         self.sch, self.cap, self.size_of = sch, cap, size_of
+        if hasattr(sch, "attach"):
+            sch.attach(self)
         self.rng = random.Random(seed)
         self.load = [0] * n0
         self.garbage = [0] * n0
@@ -125,6 +139,7 @@ class Store:
         self.moved = 0        # bytes whose LEB changed
         self.mig_written = 0  # copies, commit rewrites, room-making compactions
         self.cmp_written = 0  # compactions an append forced
+        self.erases = 0       # LEB rewrites: commits, room-making, forced
         self.pending = set()  # homes whose redirect table changed
 
     def put(self):
@@ -142,6 +157,7 @@ class Store:
                 return False
         if load[b] + self.garbage[b] + sz > sch.cap_of(b, self.cap):
             self.cmp_written += load[b]
+            self.erases += 1
             self.garbage[b] = 0
         load[b] += sz
         self.live[i] = sz
@@ -204,6 +220,7 @@ class Store:
         if dst != h:
             if self.load[dst] + self.garbage[dst] + l > sch.cap_of(dst, self.cap):
                 self.mig_written += self.load[dst]  # step 1: make room
+                self.erases += 1
                 self.garbage[dst] = 0
             self.mig_written += l                   # step 2: the copies
         # else: moving home is one rewrite of h with the slots streamed in
@@ -227,6 +244,7 @@ class Store:
         moved-away slots and any garbage)."""
         for h in self.pending:
             self.mig_written += self.load[h]
+            self.erases += 1
             self.garbage[h] = 0
         self.pending.clear()
 
@@ -395,6 +413,43 @@ class EpochAll(Mapping):
         return 0
 
 
+class Emptiest(Mapping):
+    """An oracle, for experiment 0 only: each fresh id goes to the LEB with
+    the fewest live bytes. It shows what perfect byte balance at placement
+    would give; it needs a global view no device rule has."""
+    name = "emptiest LEB (oracle)"
+
+    def __init__(self, n0, seed=0):
+        self.n = n0
+        self.memo = {}
+        self.heap = None
+        self.st = None
+
+    def attach(self, st):
+        self.st = st
+
+    def bucket(self, i):
+        b = self.memo.get(i)
+        if b is not None:
+            return b
+        load = self.st.load
+        if self.heap is None:
+            self.heap = [(load[x], x) for x in range(len(load))]
+            heapq.heapify(self.heap)
+        while True:
+            lb, x = self.heap[0]
+            if lb == load[x]:
+                break
+            heapq.heapreplace(self.heap, (load[x], x))
+        # The LEB is chosen now; put() then adds the slot to it.
+        heapq.heapreplace(self.heap, (lb + 0.5, x))  # stale until re-read
+        self.memo[i] = x
+        return x
+
+    def resize(self, n, st, n_old):
+        raise NotImplementedError("experiment 0 only")
+
+
 class Redirect(Mapping):
     """q sub-buckets per home; a home's header says where each one lives.
 
@@ -416,13 +471,19 @@ class Redirect(Mapping):
     records: a move out of a home commits by appending a redirect record to
             the home instead of rewriting it; the home's next compaction
             folds the records into its header. Other moves rewrite the home.
+    each:   the stream rebalance commits after every move instead of once
+            per source (one home rewrite per move, not per home touched).
+    blind:  the stream rebalance keeps no per-LEB state, as a device with
+            O(q) RAM would: a sub-bucket hosted away from its home with no
+            live slot yet is visible only in its home's table, so it is left
+            out of its host's projection and is never shed.
     """
 
     def __init__(self, n0, q=16, policy="stream", onfull=False, d=4,
-                 records=False, seed=0):
+                 records=False, each=False, blind=False, seed=0):
         self.n0, self.q, self.n = n0, q, n0
         self.policy, self.onfull, self.d = policy, onfull, d
-        self.records = records
+        self.records, self.each, self.blind = records, each, blind
         self.rng = random.Random(seed * 7919 + 17)
         self.loc = {}                   # (h, u) -> LEB, for sub-buckets away
         self.away = [0] * n0            # per home: sub-buckets away
@@ -434,6 +495,10 @@ class Redirect(Mapping):
             bits.append("move-on-full d=%d" % d)
         if records:
             bits.append("records")
+        if each:
+            bits.append("a commit per move")
+        if blind:
+            bits.append("no per-LEB state")
         self.name = ", ".join(bits)
 
     def sub(self, i):
@@ -455,6 +520,13 @@ class Redirect(Mapping):
         own = [] if b >= self.n0 else \
             [(b, u) for u in range(self.q) if self.where((b, u)) == b]
         return own + list(self.hosted[b])
+
+    def visible(self, st, b):
+        """What a pass that reads LEB b alone sees it serve (see blind)."""
+        out = self.served(b)
+        if self.blind:
+            out = [s for s in out if s[0] == b or st.sub_load.get(s, 0) > 0]
+        return out
 
     def relocate(self, s, dst):
         h, src = s[0], self.where(s)
@@ -561,7 +633,7 @@ class Redirect(Mapping):
         for t in range(extra):
             wu[(r + t) % q] += m
         wu[(r + whole) % q] += (H - whole) * m
-        serve = [self.served(b) for b in range(n)]
+        serve = [self.visible(st, b) for b in range(n)]
         proj = [load[b] + sum(wu[s[1]] for s in serve[b]) for b in range(n)]
         P = sum(proj)
         tgt = [P * self.cap_of(b, cap) / C for b in range(n)]
@@ -608,6 +680,8 @@ class Redirect(Mapping):
                 if dst is None:
                     continue
                 st.move_sub(s, dst)
+                if self.each:
+                    st.commit()
                 proj[b] -= w
                 proj[dst] += w
                 carry -= w
@@ -616,6 +690,35 @@ class Redirect(Mapping):
                 if proj[b] <= tgt[b] or carry < m:
                     break
             st.commit()
+
+    def dry_on_full(self, st, L, i, need, rng):
+        """Whether put() would succeed after on_full(), changing nothing."""
+        n = self.n
+        cands = [x for x in (rng.randrange(n) for _ in range(self.d))
+                 if x != L]
+        if not cands:
+            return False
+        dst = min(cands, key=lambda x: st.load[x] / self.cap_of(x, st.cap))
+        s_new = self.sub(i)
+        best, bl = None, 0
+        for s in self.served(L):
+            l = st.sub_load.get(s, 0) + (need if s == s_new else 0)
+            if l > bl and st.load[dst] + l <= self.cap_of(dst, st.cap) and \
+                    st.load[dst] + l < st.load[L] + need and \
+                    self.table_ok(st, s, dst):
+                best, bl = s, l
+        if best is None:
+            return False
+        h, l = best[0], st.sub_load.get(best, 0)
+        away_h = self.away[h] + (dst != h) - (self.where(best) != h)
+
+        def cap_after(b):
+            if b < self.n0 and (away_h if b == h else self.away[b]):
+                return st.cap - 2 * self.q
+            return st.cap
+        if best == s_new:
+            return st.load[dst] + l + need <= cap_after(dst)
+        return st.load[L] - l + need <= cap_after(L)
 
     def on_full(self, st, L, i, need):
         n = self.n
@@ -652,6 +755,13 @@ MAPPINGS = {
     "r16-onfull4": functools.partial(Redirect, q=16, policy=None, onfull=True, d=4),
     "r16-stream-onfull": functools.partial(Redirect, q=16, policy="stream",
                                            onfull=True, d=4),
+    "r32-stream-onfull": functools.partial(Redirect, q=32, policy="stream",
+                                           onfull=True, d=4),
+    "r16-stream-onfull-each": functools.partial(Redirect, q=16, policy="stream",
+                                                onfull=True, d=4, each=True),
+    "r16-stream-onfull-blind": functools.partial(Redirect, q=16, policy="stream",
+                                                 onfull=True, d=4, blind=True),
+    "emptiest": functools.partial(Emptiest),
     "r16-onfull4-rec": functools.partial(Redirect, q=16, policy=None, onfull=True,
                                          d=4, records=True),
     "r16-stream-onfull-rec": functools.partial(Redirect, q=16, policy="stream",
@@ -664,26 +774,115 @@ def name_of(mk):
 
 
 def new_store(wl, mk, seed, n0=None):
-    _, n_wl, cap, size_of = WORKLOADS[wl]
+    _, n_wl, cap, size_of = WORKLOADS.get(wl) or EXTRA_WORKLOADS[wl]
     n0 = n0 or n_wl
     return Store(MAPPINGS[mk](n0, seed=seed), n0, cap, size_of, seed), n0, cap
+
+
+def hosted_share(st):
+    """Share of live ids whose LEB is not their home id mod n0: the ids a
+    get reaches through a second header (redirect only)."""
+    sch = st.sch
+    if not isinstance(sch, Redirect) or not st.live:
+        return 0.0
+    n0 = sch.n0
+    return sum(1 for i in st.live if sch.bucket(i) != i % n0) / len(st.live)
 
 
 # --- experiments ---------------------------------------------------------------
 
 def grow_full(wl, mk, k, seed):
-    """Fill until full, grow by k LEBs, fill until full again."""
+    """Fill until full, grow by k LEBs, fill until full again. Moved and
+    written are both counted to the end of the refill, so they include the
+    moves move-on-full makes during it."""
     st, n0, cap = new_store(wl, mk, seed)
     st.fill()
     d0 = sum(st.load)
+    h0 = hosted_share(st)
     m0, w0 = st.moved, st.mig_written + st.cmp_written
     over = st.grow(n0 + k)
-    moved = st.moved - m0
+    moved_grow = st.moved - m0
     st.fill()
     d1 = sum(st.load)
     return dict(fill0=d0 / (n0 * cap), holds=d1 / d0,
-                fill1=d1 / ((n0 + k) * cap), moved=moved / d0,
-                written=(st.mig_written + st.cmp_written - w0) / d0, over=over)
+                fill1=d1 / ((n0 + k) * cap), moved=(st.moved - m0) / d0,
+                moved_grow=moved_grow / d0,
+                written=(st.mig_written + st.cmp_written - w0) / d0, over=over,
+                hosted0=h0, hosted1=hosted_share(st))
+
+
+PROBE_WRITES = 400
+PROBE_STEP = 0.005
+
+
+def probe(st, rng):
+    """Instantaneous failure rate: of the next max(400, 2 n) ids, each with
+    a fresh random size, the share that put() would refuse in the store as
+    it is now. Nothing is written, so the store does not fill during the
+    probe; move-on-full is evaluated as a dry run."""
+    sch = st.sch
+    k = max(PROBE_WRITES, 2 * len(st.load))
+    if isinstance(sch, Emptiest):
+        bmin = min(range(len(st.load)), key=st.load.__getitem__)
+        where = lambda i: bmin  # noqa: E731
+    else:
+        where = sch.bucket
+    fails = 0
+    for t in range(k):
+        i = st.nid + t
+        sz = slot_size(st.size_of(rng))
+        b = where(i)
+        if st.load[b] + sz <= sch.cap_of(b, st.cap):
+            continue
+        if sch.onfull and sch.dry_on_full(st, b, i, sz, rng):
+            continue
+        fails += 1
+    return fails / k
+
+
+def how_full(wl, mk, seed):
+    """Experiment 0. Fill with fresh ids as fill() does, and record: the fill
+    at the first refused write; the fill, failure rate, load CV and slots per
+    LEB when the stop rule fires; and the probed failure rate on a grid of
+    fills (every PROBE_STEP of capacity from the first refusal on), until the
+    stop rule has fired and the rate has reached 3 %."""
+    st, n0, cap = new_store(wl, mk, seed)
+    prng = random.Random(seed + 1000003)
+    C = n0 * cap
+    recent = deque(maxlen=1000)
+    bad = 0
+    data = 0
+    first = stop = None
+    grid = {}
+    nxt = None
+    while True:
+        if len(recent) == 1000 and not recent[0]:
+            bad -= 1
+        before = st.nid
+        ok = st.put()
+        recent.append(ok)
+        bad += not ok
+        if ok:
+            data += st.live[before]
+        if not ok and first is None:
+            first = data / C
+            nxt = math.floor(first / PROBE_STEP) * PROBE_STEP + PROBE_STEP
+        if stop is None and bad >= 10:
+            loads = st.load
+            mu = statistics.mean(loads)
+            stop = dict(fill=sum(loads) / C, rate=probe(st, prng),
+                        cv=statistics.pstdev(loads) / mu if mu else 0.0,
+                        slots=len(st.live) / n0)
+        if nxt is not None and data / C >= nxt:
+            r = probe(st, prng)
+            grid[round(nxt / PROBE_STEP)] = r
+            nxt += PROBE_STEP
+            if stop is not None and r >= 0.03:
+                break
+        if bad >= 100:  # 10 % of recent writes refused: far past any 1 %
+            break
+    return dict(first=first, stop_fill=stop["fill"], stop_rate=stop["rate"],
+                cv=stop["cv"], slots=stop["slots"], grid=grid)
 
 
 def on_demand(mk, n_start, n_max, seed, wl="4kmix", step=0.25):
@@ -699,15 +898,18 @@ def on_demand(mk, n_start, n_max, seed, wl="4kmix", step=0.25):
         n = min(n_max, n + max(1, round(n * step)))
         was = {b for b in range(len(st.load))
                if st.load[b] > st.sch.cap_of(b, cap)}
-        st.grow(n)
-        over += sum(1 for b in range(n) if b not in was and
-                    st.load[b] > st.sch.cap_of(b, cap))
+        r = st.grow(n)
+        if isinstance(st.sch, Rehash):
+            over += r  # as in experiment 1: LEBs the in-place pass overfills
+        else:
+            over += sum(1 for b in range(n) if b not in was and
+                        st.load[b] > st.sch.cap_of(b, cap))
         grows += 1
     data = sum(st.load)
     return dict(fill=fills[-1], mean_fill=sum(fills) / len(fills),
                 moved=st.moved / data,
                 written=(st.mig_written + st.cmp_written) / data,
-                grows=grows, over=over)
+                grows=grows, over=over, erases=st.erases / n)
 
 
 def no_resize(wl, mk, seed, rebalance):
@@ -772,20 +974,30 @@ class Results:
 
 E1_MAPS = ["rehash", "linear", "jump", "anchored", "epoch-new", "epoch-all",
            "r16-greedy", "r16-stream", "r32-stream", "r16-onfull4",
-           "r16-stream-onfull", "r16-stream-onfull-rec"]
+           "r16-stream-onfull", "r16-stream-onfull-each",
+           "r16-stream-onfull-blind", "r32-stream-onfull",
+           "r16-stream-onfull-rec"]
 E1_GROWS = [0.10, 0.25, 0.50, 1.00]
 E2_MAPS = ["rehash", "linear", "jump", "anchored", "epoch-all", "r16-greedy",
-           "r16-stream", "r16-stream-onfull", "r16-stream-onfull-rec"]
+           "r16-stream", "r16-stream-onfull", "r16-stream-onfull-each",
+           "r16-stream-onfull-blind", "r32-stream-onfull",
+           "r16-stream-onfull-rec"]
 E3_MAPS = [("rehash", False), ("r16-stream", True), ("r32-stream", True),
            ("r16-onfull1", False), ("r16-onfull2", False), ("r16-onfull4", False),
            ("r16-onfull4-rec", False)]
 E4_MAPS = ["rehash", "linear", "anchored", "epoch-new", "epoch-all",
            "r16-stream", "r16-stream-onfull", "r16-stream-onfull-rec"]
 E4_GROWS = [0.25, 1.00]
+E0_RUNS = [("4kmix", "rehash"), ("4kmix", "emptiest"), ("4kmix512", "rehash"),
+           ("4kmix", "r16-onfull4"), ("64kmix", "rehash"),
+           ("64kmix", "r16-onfull4")]
 
 
 def tasks(seeds):
     out = []
+    for wl, mk in E0_RUNS:
+        for s in seeds:
+            out.append(("how_full", (wl, mk, s)))
     for wl in WORKLOADS:
         n0 = WORKLOADS[wl][1]
         for mk in E1_MAPS:
@@ -809,12 +1021,40 @@ def tasks(seeds):
                 for s in seeds:
                     out.append(("grow_churn", (wl, mk, round(n0 * g), s)))
     # the slow ones first, so the pool ends evenly
-    out.sort(key=lambda t: (t[1][0] != "4k64", t[0] != "grow_full"))
+    out.sort(key=lambda t: (t[0] != "how_full", t[1][0] != "4k64",
+                            t[0] != "grow_full"))
     return out
 
 
 def pct(x):
     return "%.0f %%" % (100 * x)
+
+
+def crossing(grids, level):
+    """Fill at which the mean over seeds of the probed failure rate first
+    reaches `level`, interpolated between grid points. A seed counts 0 below
+    its first probe (it had refused nothing yet) and its last rate above its
+    last probe."""
+    lo = min(min(g) for g in grids if g)
+    hi = max(max(g) for g in grids if g)
+    prev = None
+    for k in range(lo, hi + 1):
+        vals = []
+        for g in grids:
+            if not g or k < min(g):
+                vals.append(0.0)
+            elif k > max(g):
+                vals.append(g[max(g)])
+            else:
+                vals.append(g.get(k, 0.0))
+        m = sum(vals) / len(vals)
+        if m >= level:
+            if prev is None:
+                return k * PROBE_STEP
+            pk, pm = prev
+            return (pk + (level - pm) / (m - pm) * (k - pk)) * PROBE_STEP
+        prev = (k, m)
+    return None
 
 
 def report(res, seeds):
@@ -826,14 +1066,46 @@ def report(res, seeds):
     w("module docstring states the model. Means over seeds; ± is the")
     w("half-width of the 95 % interval of the mean.\n")
 
+    w("## Experiment 0: how full is full\n")
+    w("Fill with fresh ids. **first refusal**: fill at the first refused")
+    w("write. **at the stop rule** (10 of the last 1 000 writes refused, the")
+    w("\"full\" of every other experiment): fill, the probed failure rate,")
+    w("the coefficient of variation of LEB loads and the live slots per LEB.")
+    w("**fill at 1 %**: where the mean over seeds of the probed failure rate")
+    w("crosses 1 %%. A probe draws a fresh size for each of the next max(%d,"
+      % PROBE_WRITES)
+    w("2 n) ids and counts the share put() would refuse in the store as it")
+    w("is, writing nothing (move-on-full as a dry run); probes run every")
+    w("%.1f %% of capacity from the first refusal on. The emptiest-LEB" %
+      (100 * PROBE_STEP))
+    w("mapping is an oracle, not a device rule.\n")
+    w("| workload | mapping | first refusal | fill at stop | rate at stop | "
+      "fill at 1 % | load CV | slots per LEB |")
+    w("|---|---|--:|--:|--:|--:|--:|--:|")
+    for wl, mk in E0_RUNS:
+        label = (WORKLOADS.get(wl) or EXTRA_WORKLOADS[wl])[0]
+        a = (wl, mk)
+        fr = res.get("how_full", a, "first", S)[0]
+        sf, sh = res.get("how_full", a, "stop_fill", S)
+        sr = res.get("how_full", a, "stop_rate", S)[0]
+        cv = [res.rows[("how_full", a + (x,))]["cv"] for x in S]
+        sl = res.get("how_full", a, "slots", S)[0]
+        x1 = crossing([res.rows[("how_full", a + (x,))]["grid"] for x in S],
+                      0.01)
+        w("| %s | %s | %s | %s ±%.0f | %.1f %% | %s | %.2f-%.2f | %.1f |" % (
+            label, name_of(mk), pct(fr), pct(sf), 100 * sh, 100 * sr,
+            "-" if x1 is None else pct(x1), min(cv), max(cv), sl))
+    w("")
+
     w("## Experiment 1: grow a full store once\n")
     w("Fill with fresh ids until full, grow by k LEBs, fill until full again.")
     w("**holds**: data held when full again ÷ data held when full before (the")
     w("ideal is the growth factor). **fill after**: data ÷ capacity of the")
-    w("grown store when full again. **moved**: bytes whose LEB changed.")
-    w("**written**: moved copies + commit rewrites of homes + compactions the")
-    w("migration's garbage forced during the refill. Moved and written are ÷")
-    w("data before the grow.\n")
+    w("grown store when full again. **moved**: bytes whose LEB changed, from")
+    w("the grow to the end of the refill (so including the moves move-on-full")
+    w("makes during the refill). **written**: moved copies + commit rewrites")
+    w("of homes + compactions the migration's garbage forced during the")
+    w("refill. Moved and written are ÷ data before the grow.\n")
     for wl, (label, n0, cap, _) in WORKLOADS.items():
         ks = [round(n0 * g) for g in E1_GROWS]
         hdr = " | ".join("+%d %% (%.2f×)" % (round(100 * g), 1 + k / n0)
@@ -873,6 +1145,20 @@ def report(res, seeds):
             cells.append("+%d LEBs (%.2f×): holds %.2f ±%.2f, moved %s, %d over"
                          % (k, 1 + k / n0, m, h, pct(mv), round(ov)))
         w("\nRehash off its special ratios: " + "; ".join(cells) + ".\n")
+        cells = []
+        for mk in ("r16-stream-onfull", "r32-stream-onfull"):
+            h0 = res.get("grow_full", (wl, mk, ks[0]), "hosted0", S)[0]
+            hs = [res.get("grow_full", (wl, mk, k), "hosted1", S)[0]
+                  for k in ks]
+            mg = [res.get("grow_full", (wl, mk, k), "moved_grow", S)[0]
+                  for k in ks]
+            cells.append("%s: %s of live ids hosted when full before the grow, "
+                         "%s after the refill; moved by the rebalance at the "
+                         "grow alone %s" % (name_of(mk), pct(h0),
+                                            " / ".join(pct(x) for x in hs),
+                                            " / ".join(pct(x) for x in mg)))
+        w("Hosted ids (a get reads a second header) and moves at grow time, "
+          "+10 / +25 / +50 / +100 %: " + "; ".join(cells) + ".\n")
     w("For a rehash, \"over\" counts LEBs an ascending in-place pass overfills")
     w("on the way; for the others, LEBs whose final state does not fit.\n")
 
@@ -880,10 +1166,15 @@ def report(res, seeds):
     w("4 KB blocks, mixed payloads. Formatted at 509 LEBs (a quarter of the")
     w("device); each time the store is full it grows by 25 % of its size, up")
     w("to n_max. **final fill**, and the **mean** fill over every full point.")
-    w("**moved**, **written** ÷ final data. **over**: LEBs a grow left over")
-    w("capacity that were not over before it.\n")
-    w("| mapping | n_max | grows | final fill | mean fill at full | moved | written | over |")
-    w("|---|--:|--:|--:|--:|--:|--:|--:|")
+    w("**moved**, **written** ÷ final data, over the whole life (moved")
+    w("includes the moves of move-on-full). **over**: summed over the grows;")
+    w("for a rehash, LEBs the ascending in-place pass overfills on the way")
+    w("(as in experiment 1); for the others, LEBs a grow left over capacity")
+    w("that were not over before it. **erases per LEB**: LEB rewrites")
+    w("(home commits, room-making and forced compactions; copies are")
+    w("appends) ÷ final LEBs.\n")
+    w("| mapping | n_max | grows | final fill | mean fill at full | moved | written | over | erases per LEB |")
+    w("|---|--:|--:|--:|--:|--:|--:|--:|--:|")
     for mk in E2_MAPS:
         for n_max in (2038, 1600):
             a = (mk, 509, n_max)
@@ -893,8 +1184,10 @@ def report(res, seeds):
             mv = res.get("on_demand", a, "moved", S)[0]
             wr = res.get("on_demand", a, "written", S)[0]
             ov = res.get("on_demand", a, "over", S)[0]
-            w("| %s | %d | %.0f | %s ±%.0f | %s | %.2f | %.2f | %.0f |" % (
-                name_of(mk), n_max, g, pct(f), 100 * fh, pct(mf), mv, wr, ov))
+            er = res.get("on_demand", a, "erases", S)[0]
+            w("| %s | %d | %.0f | %s ±%.0f | %s | %.2f | %.2f | %.0f | %.1f |" % (
+                name_of(mk), n_max, g, pct(f), 100 * fh, pct(mf), mv, wr, ov,
+                er))
 
     w("\n## Experiment 3: no resize\n")
     w("Fill until full. 'stream' then rebalances once at the same size and")

@@ -13,6 +13,7 @@
  */
 
 #include <stdint.h>
+#include <string.h>
 
 struct geo {
 	uint16_t n;        /* buckets now */
@@ -94,5 +95,36 @@ uint16_t map_redirect(const struct geo *g, uint64_t id,
 	const uint16_t loc = home->host[row & (Q - 1u)];
 
 	*home_bid = h;
+	return loc == 0xffffu ? h : loc;
+}
+
+/* The same resolver as it would sit in blob_db.c on a store that may or may
+ * not carry the feature: gated on the store's incompat bit 3 and on the
+ * home header's magic (compared with memcmp, as BUCKET_MAGIC is today).
+ * hdr is the home's first 16 + 2Q bytes, read in one go; the table is
+ * little-endian u16 after the 16 B header. */
+#define INCOMPAT_REDIRECT (1u << 3)
+static const uint8_t BDBR_MAGIC[4] = { 'B', 'D', 'B', 'R' };
+
+struct store_state {
+	uint32_t incompat;
+	uint16_t n0;
+};
+
+uint16_t map_redirect_gated(const struct store_state *st, uint64_t id,
+			    const uint8_t *hdr, uint16_t *home_bid)
+{
+	const uint64_t row = id / st->n0;
+	const uint16_t h = (uint16_t)(id - row * st->n0);
+
+	*home_bid = h;
+	if ((st->incompat & INCOMPAT_REDIRECT) == 0u ||
+	    memcmp(hdr, BDBR_MAGIC, 4) != 0) {
+		return h;
+	}
+
+	const uint8_t *p = hdr + 16u + 2u * (uint32_t)(row & (Q - 1u));
+	const uint16_t loc = (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+
 	return loc == 0xffffu ? h : loc;
 }
