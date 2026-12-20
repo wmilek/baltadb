@@ -21,9 +21,10 @@ myst_enable_extensions = []
 suppress_warnings = ['myst.header', 'myst.xref_missing']
 
 templates_path = ['_templates']
-# proposals/sizing is a measurement harness (see its README), not a doc page.
+# proposals/sizing and proposals/resize are measurement harnesses (see their
+# READMEs), not doc pages.
 exclude_patterns = ['_build_sphinx', '_doxygen', 'proposals/sizing',
-                    'Thumbs.db', '.DS_Store']
+                    'proposals/resize', 'Thumbs.db', '.DS_Store']
 
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
