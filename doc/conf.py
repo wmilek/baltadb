@@ -30,6 +30,11 @@ exclude_patterns = ['_build_sphinx', '_doxygen', 'proposals/sizing',
 
 html_theme = 'alabaster'
 
+# Copied verbatim to the site root (not processed as pages).
+# googlec9637ddd2795deb9.html is the Google Search Console ownership
+# check for https://wmilek.github.io/baltadb/ and must stay published.
+html_extra_path = ['_extra']
+
 # -- Options for Intersphinx -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/extensions/intersphinx.html
 
