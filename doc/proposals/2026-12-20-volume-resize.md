@@ -2,9 +2,11 @@
 
 Status: **proposal** — exploration, nothing implemented · 2026-12-20
 · Target: `doc/impl/l1_bucketlog.md`, `doc/impl/l0_backends.md`,
-  `lib/blob_db/blob_db.c`, `lib/blob_db/blob_db_slot_index.c`,
-  `lib/blob_db/blob_db_store_ubi.c`, `doc/layers/l0_flash.md`,
-  `doc/layers/l1_blob_db.md`
+  `doc/layers/l0_flash.md`, `doc/layers/l1_blob_db.md`,
+  `doc/tools/blob_db_export.md`, `lib/blob_db/` (new
+  `blob_db_redirect.c`), `include/app/lib/blob_db*.h` (new
+  `blob_db_redirect.h`), `app_diag`, `tests/lib/blob_db`; every site is
+  listed in §7.3 and §7.10
 · Evidence: `doc/proposals/resize/` — bucket-fill simulation
   (`sim_resize.py`, `RESULTS.md`), crash model (`crash_model.py`,
   `CRASH_RESULTS.md`), resolver code sizes (`resolvers.c`, `measure.sh`)
@@ -24,85 +26,119 @@ implementations. Two follow-up questions:
 
 **Short answer.**
 
-- **Keep one `blob_db`.** Add resize as an opt-in format feature, with its
-  code in its own source file behind Kconfig, as the slot index is today.
+- **Keep one `blob_db`.** Add resize as two opt-in options, their code in
+  a source file of its own, as the slot index is today:
+  `CONFIG_BLOB_DB_REDIRECT`, the format feature with the move and its
+  policies, and `CONFIG_BLOB_DB_RESIZE`, the grow and shrink calls (UBI
+  only).
   - A second implementation would read flash the same way, so it would be
     no faster.
-  - It would be no smaller: the resize code is the same 4–7 KiB (an
-    estimate) either way. The core it would duplicate measured 8.9 KiB in
+  - It would be no smaller: the resize code is the same estimated
+    7–9 KiB either way. The core it would duplicate measured 8.9 KiB in
     October, and has grown since.
   - It would double the crash-critical code and its 24-scenario test
     matrix (§6).
 - **The placement rule is sub-bucket redirect** (§4, §7). An id's home is
   still `id % n0`, where n0 is the bucket count at format. Each home's ids
-  are dealt into q = 16 sub-buckets. When a sub-bucket lives in another
-  LEB, the home's own bucket header says where, in a 32 B table.
+  are dealt into q = 16 sub-buckets. A sub-bucket may live in another LEB,
+  its *host*; the home's own bucket header then says where, in a 32 B
+  table, and the sub-bucket's ids are *hosted*. Two policies move
+  sub-buckets:
+  - a two-pass rebalance at a resize ("stream");
+  - a move of one sub-bucket to the emptiest of 4 random LEBs when a
+    write finds its LEB full ("move-on-full").
 - **A store stays byte for byte today's format until it is given the
-  feature bit.** A build with the option formats today's store. Only an
-  explicit call sets the bit: `blob_db_ubi_resize()`, or the call that
-  enables move-on-full on a store that is not resized (§7.1). From then on,
-  builds without the option refuse the store, whether or not anything has
-  moved.
-- **What a resize adds, and what a get pays** (§5.5, §7.2).
+  feature bit.** A build with `REDIRECT` formats today's store. Only an
+  explicit call sets the bit: `blob_db_ubi_resize()`, or
+  `blob_db_redirect_enable()` on a store that is not resized but should
+  use move-on-full (§7.1). From then on, builds without `REDIRECT` refuse
+  the store, whether or not anything has moved.
+- **After a resize, is a new structure added, and does every get need an
+  extra read?** (§5.5, §7.2)
   - On flash: the bit and log2 q in the master. Each home with a
     sub-bucket away gets a 48 B `BDBR` header instead of the 16 B one,
     carrying a table of q = 16 host numbers. There is no global table and
     no RAM per bucket.
-  - On a store with the bit, every get reads the home's header as 48 B:
-    +8 µs. An id still at home needs nothing more.
-  - A hosted id then reads the host's 16 B header: +81 µs in all, about
-    +5 % of a 1.56 ms get. That figure is one `blob_db` get at persondb's
-    shipped geometry (18 slots walked, about 200 B payload), derived from
-    the DK's read model.
-  - Hosted ids are more numerous than the data a grow moves, because new
-    ids land in the moved sub-buckets. In the simulation, after the store
-    has filled again, 23 / 37 / 52 / 64 % of live ids are hosted after a
-    +10 / +25 / +50 / +100 % grow on 4 KB blocks (27 / 41 / 53 / 65 % on
-    64 KB). On 4 KB that averages +1.6 / +2.2 / +2.9 / +3.5 % per get.
-  - With `CONFIG_BLOB_DB_SLOT_INDEX`, a hosted id has no index cell and
-    walks: about 1.64 ms where a hit takes about 0.26 ms. On a store with
-    the bit, index-path writes and misses at home also read the 48 B
-    header, where today they read no header: +81 µs.
+  - On a store with the bit, a get that reads the home's 16 B header
+    today reads 48 B instead: +8 µs. An id still at home needs nothing
+    more. With the slot index, a hit at home still reads no header.
+  - A hosted id then reads the host's header too: +81 µs in all, about
+    +4.6 % of a 1.78 ms get. That get is derived from the DK's read model
+    at persondb's shipped geometry, whose 18-slot walk `l1_bucketlog.md`
+    §5.4a measured as 73 % of its flash time.
+  - So the extra read is for hosted ids only, but they become many: new
+    ids land in moved sub-buckets. After a +10 / +25 / +50 / +100 % grow
+    and a refill, 27 / 41 / 53 / 65 % of live ids are hosted on 64 KB
+    blocks: +1.6 / +2.1 / +2.6 / +3.1 % per get on average. A store grown
+    on demand from a quarter of the device, simulated on 4 KB blocks
+    only, ends with 86 % hosted: +4.0 %.
+  - With `CONFIG_BLOB_DB_SLOT_INDEX` the cost is much larger. Hosted ids
+    get no index cell and walk: about 1.86 ms where a hit takes about
+    0.48 ms. If every get at home hits, the mean get goes from 0.48 ms to
+    about 0.86 / 1.04 / 1.20 / 1.38 ms after those grows, and to 1.67 ms
+    grown on demand (the 4 KB share). Such a product needs the index to cover
+    hosts before it resizes (§7.8, §11).
+  - Index-path writes of ids without a cell, and misses at home, with the
+    home's cursor known, also read the 48 B header, where today they read
+    none: +81 µs.
 - **Grow** (§7.6). `blob_db_ubi_resize(target)` appends empty LEBs, which
   UBI hands over erased. A rebalance then moves whole sub-buckets onto
-  them, and move-on-full keeps the store balanced afterwards. A store can
-  grow to q × n0 bucket LEBs.
+  them, and move-on-full keeps the store balanced afterwards. On the DK's
+  118-LEB store the rebalance of a +10 to +100 % grow rewrites 128–157
+  LEBs: about 4–6 min with UBI's atomic replace (2–3 min while its free
+  pool keeps up), 11–13 min through the scratch protocol.
+  `blob_db_rebalance(budget)` spreads that work. A store can grow to
+  q × n0 bucket LEBs.
 - **Shrink gives back only LEBs added since format** (§7.7).
   - Homes never move, so the floor is the format size, n0 + 3 LEBs. A
     store formatted over the whole device, today's default, can never
-    shrink.
-  - Shrink first moves every hosted sub-bucket below the target. If they
-    do not fit, it stops with `-ENOSPC`, and the store stays valid at its
-    old size. The bit stays either way.
-  - A product that may lend LEBs to another volume must format small
-    (phase 0's initial volume size) and grow.
-- **The textbook hashing rules fail here, because a blob_db bucket has no
+    shrink. A later format sets the volume back to the configured size,
+    so a reformatted store can shrink again.
+  - Shrink first moves every sub-bucket hosted at or beyond the target
+    below it. If they do not fit, or a home's table or a host it must
+    empty cannot be read, it stops with `-ENOSPC` or `-EIO`, and the
+    store stays valid at its old size. The bit stays either way.
+  - A product that may lend LEBs to another volume must format small (an
+    initial volume size, §11 phase 0) and grow.
+- **The other placement rules fail here, because a blob_db bucket has no
   overflow:** the store is full when its fullest bucket is (§3, §4).
-  - Rehash moves 88–99 % of the data at any grow except exactly 1.5× and
-    2× (about 65 % and 50 % there). More to the point, it cannot run in
-    place: an in-place pass overfills most LEBs on uniform 64 B payloads
-    (1 842 of 2 038 at +10 %) and on 64 KB blocks at +10 % and +25 %, and
-    up to 6 % of LEBs on 4 KB mixed payloads.
+  - Rehash (`id % n` with the new n) moves 88–99 % of the data at any
+    grow except exactly 1.5× and 2× (about 65 % and 50 % there). More to
+    the point, it cannot run in place: an in-place pass overfills most
+    LEBs on uniform 64 B payloads (1 842 of 2 038 at +10 %) and on 64 KB
+    blocks at +10 % and +25 %, and up to 6 % of LEBs on 4 KB mixed
+    payloads.
   - Linear hashing leaves the unsplit buckets full until the store has
     doubled (1.00–1.15× before that).
-  - Anchored jump splits at random. On 4 KB blocks it recovers little at
-    any size (at most 1.10× up to +50 % on 64 B payloads, 1.08–1.52× on
-    mixed ones). On 64 KB blocks it resizes about as well as rehash
-    (1.13 / 1.25 / 1.45 / 1.80×) and writes far less than redirect. Being
-    stateless, it cannot carry move-on-full, so it stays at the 76 %
-    starting fill against redirect's 93–98 % (§4).
+  - Anchored jump (`id % n0` unless a jump hash of the id lands on a LEB
+    added since format) splits at random. On 4 KB blocks it recovers
+    little at any size (at most 1.10× up to +50 % on 64 B payloads,
+    1.08–1.52× on mixed ones). On 64 KB blocks it resizes about as well as
+    rehash (1.13 / 1.25 / 1.45 / 1.80×) and writes far less than
+    redirect. Having no per-sub-bucket table, it cannot record where one
+    sub-bucket went, so it cannot carry move-on-full: it starts 76 % full
+    and ends 68–77 % full after the grows, against redirect's 98 % and
+    93–97 % (§4).
   - Jump hash costs about 30 % of capacity before any resize on uniform
     64 B payloads (70 % against 99 %), and 8–10 points on mixed ones.
+  - The two epoch rules add one entry, (first id, LEBs), per grow: a new
+    structure with no extra read. Sending new ids only to new LEBs
+    collapses under churn: after a 25 % grow the store holds less than
+    before it (0.58× on 4 KB blocks) and refuses 15 % of inserts.
+    Spreading them over every LEB gains almost nothing while the old data
+    stays (1.07× at +50 %, §5.1). Once it churns, the rule holds about
+    what rehash holds (1.21× / 1.80× at +25 / +100 % on 4 KB blocks), but
+    stays 43 % / 40 % full, against redirect's 79 % (§5.4).
 - **Simulated** (`sim_resize.py`, 20 seeds; 4 KB blocks, assumed
-  log-normal payload sizes). Redirect uses two policies: a two-pass
-  rebalance at resize ("stream"), and a move of one sub-bucket when a
-  write finds its LEB full ("move-on-full").
-  - Together they hold 1.10, 1.23, 1.48 and 1.95× the data after growing
-    a full store by 10, 25, 50 and 100 % (the ideal is 1.10–2.00×). The
-    store stays 80–82 % full after each of those grows.
+  log-normal payload sizes).
+  - Stream and move-on-full together hold 1.10, 1.23, 1.48 and 1.95× the
+    data after growing a full store by 10, 25, 50 and 100 % (the growth
+    factors are 1.10–2.00×). The store stays 80–82 % full after each of
+    those grows.
   - Grown on demand from a quarter of the device, it ends 80 % full,
-    against 21–48 % for every other placement rule (57–59 % for redirect
-    without move-on-full) (§5).
+    against 21–54 % for every other placement rule (57–59 % for redirect
+    without move-on-full). The 54 % is epoch with new ids to new LEBs,
+    which collapses once data churns (§5.2, §5.4).
 - **A finding that matters more than resize.** In the simulation, with
   the assumed mixed payload sizes, today's store is already full at
   **44 %** of its capacity on 4 KB blocks and **76 %** on 64 KB blocks,
@@ -121,32 +157,47 @@ implementations. Two follow-up questions:
   offline route, and as the way back to a build without the feature: about
   13 + 20 min for 3.2 MB over the DK's UART.
 - **Costs:**
-  - an estimated 4–7 KiB of code, not measured;
-  - no persistent RAM; a static O(q) block for the rebalance;
+  - an estimated 7–9 KiB of code, not measured. The resize calls
+    themselves are about 0.5 KiB of it, and phase 0's volume size and
+    seam about 0.3 KiB; the rest is the format feature, the move and its
+    policies, which a product that wants move-on-full without resize also
+    needs (§9);
+  - no RAM that grows with the store: a fixed static block of about
+    1.3 KB for the rebalance and the batch's pending set, reserved
+    whenever `REDIRECT` is on (§7.5);
   - writes. Moves copy data and rewrite homes: 1.05–1.73× the data per
     grow on 4 KB blocks and 1.95–3.19× on 64 KB, and 6.6× the final data
     over a life grown on demand (about six erases per LEB). That is more
     than rehash writes (4.8×). Those figures need the batch's pending set
     (§7.4); a commit per move would write 3.7–9.9× per grow on 4 KB;
+  - the lookup cost above, large with the slot index until the index
+    covers hosts;
   - worst-case write latency: a write that triggers move-on-full can
-    rewrite four LEBs, up to about 20 s on the DK's 64 KB NOR through the
-    scratch protocol. `CONFIG_BLOB_DB_MOVE_ON_FULL` can turn it off
-    (§7.5);
+    rewrite four LEBs. On the DK's 64 KB NOR that is about 3.2 s with
+    atomic replace while UBI's free pool lasts, 7.6 s once each rewrite
+    must erase first, and up to about 20 s through the scratch protocol.
+    `CONFIG_BLOB_DB_MOVE_ON_FULL` can turn it off (§7.5);
   - a one-way format bit: a store that carries it is refused by builds
     without the feature, and the way back is export, format and import;
   - a new loss mode under UBI damage. If UBI reverts a home to its
     previous copy, the old table comes back, and a sub-bucket is lost or
-    served stale; if it reverts a host, the copies made to it are lost.
-    Phases 1–3 accept this as a residual risk; host generations and a
-    damage map over every LEB are phase 4 (§7.9);
-  - about 25 sites that must all learn the new header and the split of
-    the bucket count (§7.3). One missed site formats a home and loses its
-    data. A test-only "pre-redirected" format mode is proposed to run the
+    served stale. If it reverts a host, the copies made to it are lost,
+    or older ones come back. Phases 1–3 accept this as a residual risk;
+    host generations and a damage map over every LEB are phase 4 (§7.9);
+  - the 28 kinds of site listed in §7.3, some 50 functions and places
+    plus the data offset's 19 uses, that must all learn the new header
+    and the split of the bucket count. A missed header or format site
+    formats a home and loses its data; a missed loop bound skips hosted
+    ids. A test-only "pre-redirected" format mode is proposed to run the
     existing suite over every site (§10).
 - **Needed whatever the L1 rule (§11, phase 0):** today the volume takes the
   whole UBI device, and the L0 contract forbids `n_pebs` from changing
-  (§1). Phase 0 adds an initial volume size, amends the contract and
-  writes the feature-upgrade call.
+  (§1). Phase 0 adds a volume size applied at creation and at every
+  format, amends the contract, and writes the generic feature-upgrade
+  writer (two master rotations; open item 7 of the master-log proposal,
+  `2026-10-28-master-log.md`) that phase 1's
+  `blob_db_redirect_enable()` uses. Phases 1 and 2 need only that writer;
+  the rest of phase 0 is for resize.
 
 ---
 
@@ -309,9 +360,13 @@ The two epoch rules move no data at all; they differ in where new ids go.
 
 Sub-bucket redirect is the "fixed number of partitions plus a map" answer
 that distributed stores use for rebalancing. Here the map is split across
-the homes' own bucket headers. A lookup that walks reads the home's header
-anyway, so the map costs no extra read on that path and no RAM; a
-slot-index hit is the exception (§5.5). A sub-bucket is a round class: ids
+the homes' own bucket headers. A lookup that reads the home's header today
+reads the map in the same read: 32 B more (+8 µs) and no RAM; only an id
+whose sub-bucket is away reads a second header. With the slot index, a hit
+at home still reads no header, because its cell stands for the table;
+index-path writes of ids without a cell and misses at home, with the
+home's cursor known, now read the 48 B header, and hosted ids have no cell
+and walk (§5.5, §7.2, §7.8). A sub-bucket is a round class: ids
 n0·(r·q + u) … n0·(r·q + u) + n0 − 1 land in sub-bucket u of every home.
 So the next rounds of ids go to a known u, which the rebalance uses to
 predict inflow (§7.5).
@@ -328,10 +383,10 @@ Verdicts, from §5:
 |---|---|
 | rehash | moves 88–99 % of the data, except at exactly 1.5× and 2×, and cannot run in place on a full store |
 | linear hashing | leaves the unsplit buckets full until the store has doubled (1.00–1.15× before that) |
-| anchored jump | on 4 KB blocks recovers little at any size (1.00–1.10× up to +50 % and 1.44× at +100 % on 64 B payloads, 1.08–1.52× on mixed) and leaves 29–46 LEBs over capacity on 64 B payloads. On 64 KB blocks it resizes about as well as rehash, but being stateless it cannot carry move-on-full: 76 % starting fill against 93–98 % |
+| anchored jump | on 4 KB blocks recovers little at any size (1.00–1.10× up to +50 % and 1.44× at +100 % on 64 B payloads, 1.08–1.52× on mixed) and leaves 29–46 LEBs over capacity on 64 B payloads. On 64 KB blocks it resizes about as well as rehash, but with no per-sub-bucket table it cannot carry move-on-full: 76 % full before a grow and 68–77 % after, against redirect's 98 % and 93–97 % |
 | jump hash | about 30 % less capacity before any resize on uniform 64 B payloads (70 % against 99 %), 8–10 points on mixed payloads |
 | epoch, new ids to new LEBs | collapses under churn: after a 25 % grow it holds less data than before the grow (0.58× / 0.40×) and refuses 15–24 % of inserts; after a doubling it holds 1.13× |
-| epoch, new ids over all LEBs | gains almost nothing unless the old data churns |
+| epoch, new ids over all LEBs | gains almost nothing unless the old data churns. Under churn it holds about what rehash holds, and fills as little: 40–43 % on 4 KB blocks and 68–73 % on 64 KB, against redirect's 79 % and 94–97 % (§5.4) |
 | **sub-bucket redirect** | **proposed** |
 
 ## 5. Measurements
@@ -384,7 +439,12 @@ Fill the store until it is full, grow it by k LEBs, and fill until full
 again.
 
 - **fill**: data ÷ the grown store's capacity.
-- **holds**: data after ÷ data before. The ideal is the growth factor.
+- **holds**: data after ÷ data before. The growth factor keeps the fill as
+  it was. A rule that starts below its best fill can exceed it: stream's
+  rebalance at the grow also corrects the imbalance that made the store
+  full at 44 % (2.25× at +100 %), and epoch with new ids to new LEBs sends
+  every new id to the empty LEBs. Compare rules by their fill after the
+  grow.
 
 4 KB blocks, mixed payloads. Each cell is fill · holds:
 
@@ -455,9 +515,12 @@ new ids that landed in moved sub-buckets.
 
 On 64 KB blocks the writes are larger: every move rewrites a 64 KB home for
 a sub-bucket of a few KB. Anchored jump resizes about as well as rehash and
-writes far less than redirect. What it cannot do is move-on-full, so it
-keeps the 76 % starting fill. After the refill, 27 / 41 / 53 / 65 % of
-live ids are hosted (8 % before the grow).
+writes far less than redirect. Having no per-sub-bucket table, it cannot
+carry move-on-full, so it stays near its 76 % starting fill. After the
+refill, 27 / 41 / 53 / 65 % of live ids are hosted (8 % before the grow).
+The grow itself, before the refill, writes 108 / 114 / 120 / 128 % of the
+7.5 MB held, in 128 / 136 / 145 / 157 LEB rewrites (§7.6 turns that into
+time).
 
 ### 5.2 Grow on demand
 
@@ -465,27 +528,36 @@ live ids are hosted (8 % before the grow).
 of the device. Each time it is full it grows by 25 % of its size, up to
 2 038 LEBs (7 grows) or 1 600 LEBs (6 grows).
 
-| rule | final fill (2 038 / 1 600) | mean fill when full | moved | written | LEBs overfilled | erases per LEB |
-|---|--:|--:|--:|--:|--:|--:|
-| rehash | 44 / 45 % | 46 % | 3.30× | 4.78× | 390 | 1.5 |
-| linear hashing | 48 / 40 % | 44 % | 0.42× | 0.59× | 0 | 0.2 |
-| jump hash | 38 / 39 % | 38 % | 0.61× | 0.82× | 8 | 0.1 |
-| anchored jump | 38 / 40 % | 41 % | 0.65× | 0.86× | 12 | 0.2 |
-| epoch, new ids over all LEBs | 21 / 24 % | 33 % | 0 | 0 | 0 | 0 |
-| redirect, greedy (a global heap, O(n0·q) RAM) | 57 / 56 % | 54 % | 0.96× | 2.37× | 0 | 1.9 |
-| redirect, stream | 59 / 60 % | 56 % | 0.28× | 4.03× | 0 | 4.0 |
-| **redirect, stream + move-on-full** | **80 / 82 %** | **83 %** | 0.59× | 6.60× | 0 | 6.3 |
-| the same, with no per-LEB state (§7.5) | 80 / 82 % | 83 % | 0.59× | 6.53× | 0 | 6.3 |
-| the same, a commit per move | 80 / 82 % | 83 % | 0.59× | 9.45× | 0 | 9.1 |
-| redirect q32, stream + move-on-full | 83 / 84 % | 85 % | 0.46× | 7.98× | 0 | 7.9 |
+Every column after the first is for 2 038 LEBs unless it says otherwise:
+
+| rule | final fill (2 038 / 1 600) | mean fill when full | moved | written | LEBs overfilled | erases per LEB | hosted (2 038 / 1 600) |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| rehash | 44 / 45 % | 46 % | 3.30× | 4.78× | 390 | 1.5 | — |
+| linear hashing | 48 / 40 % | 44 % | 0.42× | 0.59× | 0 | 0.2 | — |
+| jump hash | 38 / 39 % | 38 % | 0.61× | 0.82× | 8 | 0.1 | — |
+| anchored jump | 38 / 40 % | 41 % | 0.65× | 0.86× | 12 | 0.2 | — |
+| epoch, new ids to new LEBs | 54 / 55 % | 54 % | 0 | 0 | 0 | 0 | — |
+| epoch, new ids over all LEBs | 21 / 24 % | 33 % | 0 | 0 | 0 | 0 | — |
+| redirect, greedy (a global heap, O(n0·q) RAM) | 57 / 56 % | 54 % | 0.96× | 2.37× | 0 | 1.9 | 82 / 73 % |
+| redirect, stream | 59 / 60 % | 56 % | 0.28× | 4.03× | 0 | 4.0 | 81 / 74 % |
+| **redirect, stream + move-on-full** | **80 / 82 %** | **83 %** | 0.59× | 6.60× | 0 | 6.3 | 86 / 82 % |
+| the same, with no per-LEB state (§7.5) | 80 / 82 % | 83 % | 0.59× | 6.53× | 0 | 6.3 | 86 / 82 % |
+| the same, a commit per move | 80 / 82 % | 83 % | 0.59× | 9.45× | 0 | 9.1 | 86 / 82 % |
+| redirect q32, stream + move-on-full | 83 / 84 % | 85 % | 0.46× | 7.98× | 0 | 7.9 | 87 / 80 % |
 
 - **Moved and written** are ÷ the final data, over the whole life of the
   store. Moved includes the moves of move-on-full.
 - **LEBs overfilled** are summed over the grows. For rehash it is LEBs
   that the ascending in-place pass overfills on the way, as in §5.1. For
-  the others it is LEBs a grow left over capacity.
+  the others it is LEBs a grow left over capacity that were not over
+  before it.
 - **Erases per LEB** count LEB rewrites (home commits, room-making and
   forced compactions) ÷ the final LEBs. Copies are appends.
+- **Hosted** is the share of live ids at the end whose sub-bucket is away
+  from its home. Grown on demand, almost every id is hosted, so almost
+  every get reads a second header (§5.5).
+- **Epoch with new ids to new LEBs** ends 54–55 % full here, where nothing
+  is deleted. Once data churns it collapses (§5.4).
 
 The 6.60× is about 42 MB written over seven grows. That is about six
 erases per LEB, about 12 800 rewrites, which is small against NOR
@@ -510,8 +582,8 @@ rule, the d=4 fills are 81 % and 96 % (Experiment 0).
 
 On uniform payloads, today's rule is already ideal. On mixed payloads,
 move-on-full almost doubles the usable capacity of a 4 KB-block store,
-with no resize and no RAM. That is the largest effect this exploration
-found.
+with no resize and no RAM that grows with the store. That is the largest
+effect this exploration found.
 
 ### 5.4 Grow, then churn
 
@@ -531,7 +603,8 @@ tests whether a layout made at grow time survives use.
 | redirect, stream at grow only | 1.07 · 38 % / 1.59 · 35 % | 1.10 · 66 % / 1.81 · 68 % |
 | **redirect, stream + move-on-full** | **1.21 · 79 % / 1.92 · 79 %**; move cost 0.77 / 0.07 | **1.25 · 97 % / 1.93 · 94 %**; move cost 0.58 / 0.00 |
 
-Cells are holds · fill after, as in §5.1.
+Cells are holds · fill after: holds and fill as defined in §5.1, whose
+cells give them in the other order.
 
 - A rebalance made only at grow time erodes as data is replaced: stream
   alone falls from 1.27 to 1.07 at +25 %.
@@ -546,25 +619,50 @@ Cells are holds · fill after, as in §5.1.
 
 The DK's QSPI NOR read costs about 69 µs plus 0.25 µs per byte
 (`l1_bucketlog.md` §5.4a). Take one `blob_db` get at persondb's shipped
-kvhash geometry, which walks 18 slots: 73 µs for the header, 18 × 72 µs for
-the slot heads, then about 200 B of payload and the CRC, about 1 557 µs in
-all. This is a derivation, not a measurement. A persondb map get makes two
-`blob_db` calls, about 7 ms in all (`app_cbor_persondb/RESULTS.md`).
+kvhash geometry, which walks 18 slots: 73 µs for the 16 B header and
+18 × 72 = 1 296 µs for the slot heads. `l1_bucketlog.md` §5.4a measured
+that walk as 73 % of persondb's flash time, so a get takes about
+1 296 / 0.73 ≈ 1 775 µs; the payload (about 1 KB) and its CRC are the
+rest. An index hit reads the slot head, the payload and the CRC: about
+478 µs.
+
+- The slot index's own measurement agrees: an access check took 10.9 ms
+  of flash time without the index and 3.0 ms with it (commit `7126bc0`),
+  about six calls of 1.8 and 0.5 ms.
+- A persondb map get makes two `blob_db` calls and measures about 7 ms on
+  the board (`app_cbor_persondb/RESULTS.md` §5b). Priced with this model,
+  that file's §5 counters (112.1 reads and 10 030 B per check, which is
+  two map gets) give about 5.1 ms of flash per map get, about 70 % of it.
+  The rest is CPU: CBOR, and the stack's per-byte work above L0. Each of
+  its calls makes about 28 reads totalling 2.5 KB, against 21 reads and
+  about 1.3 KB here, so the absolute figures below are low and their
+  percentages, if anything, high.
+- The figures below are derived from the flash model, not measured.
 
 | case | reads | one get |
 |---|---|---|
-| today, or `CONFIG_BLOB_DB_REDIRECT=n` | header 16 B + walk + payload + CRC | ≈ 1 557 µs |
-| option on, store without the feature bit | the same, after one flag test | ≈ 1 557 µs |
-| store with the bit, id at home (moved or not) | the home header read as 16 + 2q = 48 B | ≈ 1 565 µs (+0.5 %) |
-| store with the bit, id hosted | the same, then the host's 16 B header, then the host's walk | ≈ 1 638 µs (+5 %) |
-| slot index, hit at home | 3 reads: slot head, payload, CRC; the cell stands for the table | ≈ 260 µs, unchanged |
-| slot index, hosted id | home header, host header, then the host's walk: hosted ids get no cells (§7.8) | ≈ 1 638 µs, where a hit would take ≈ 260 µs |
-| slot index, store with the bit: an update with the cursor known, or a miss at home | one 48 B header read where today there is none (§7.2) | +81 µs |
+| today, or `CONFIG_BLOB_DB_REDIRECT=n` | header 16 B + walk + payload + CRC | ≈ 1 775 µs |
+| option on, store without the feature bit | the same, after one flag test | ≈ 1 775 µs |
+| store with the bit, id at home (moved or not) | the home header read as 16 + 2q = 48 B | ≈ 1 783 µs (+0.5 %) |
+| store with the bit, hosted id | the same, then the host's 16 B header, then the host's walk | ≈ 1 856 µs (+4.6 %); 8 µs more when the host is itself a redirecting home (a 48 B header) |
+| slot index, hit at home | 3 reads: slot head, payload, CRC; the cell stands for the table | ≈ 478 µs, unchanged |
+| slot index, hosted id | home header, host header, then the host's walk: hosted ids get no cells (§7.8) | ≈ 1 856 µs, where a hit takes ≈ 478 µs |
+| slot index, store with the bit: an update of an id with no cell, or a miss at home, with the home's cursor known | one 48 B header read where today there is none (§7.2) | +81 µs |
 
 For a hosted id, the host's walk is taken as long as the home's would be.
-Averaged over the live ids after a grow and refill (§5.1), a store with the
-bit pays +1.6 / +2.2 / +2.9 / +3.5 % per get after a +10 / +25 / +50 /
-+100 % grow on 4 KB blocks, without the slot index.
+Averaged over the live ids after a grow and refill (§5.1):
+
+- **Without the slot index,** a store with the bit pays +1.6 / +2.1 /
+  +2.6 / +3.1 % per get after a +10 / +25 / +50 / +100 % grow, with the
+  hosted shares of 64 KB blocks, the geometry the get is derived for
+  (+1.4 / +2.0 / +2.6 / +3.1 % with the 4 KB shares). Grown on demand
+  (§5.2, simulated on 4 KB blocks only, 86 % hosted) it pays +4.0 %.
+- **With the slot index,** if every get of an id at home hits, the mean
+  get goes from 478 µs to about 856 / 1 040 / 1 203 / 1 381 µs after
+  those grows, and to about 1 669 µs grown on demand (the 4 KB share):
+  1.8–2.9× today's, and 3.5×. This is the largest lookup cost of the
+  design. A product with the slot index needs the index to cover hosts
+  before it resizes (§7.8, §11).
 
 ### 5.6 Code size of the rule
 
@@ -602,15 +700,22 @@ against 72 µs per flash read.
   43 % / 81 % (4 KB) and 71 % / 96 % (64 KB), against 44 % / 82 % and
   76 % / 98 % at the stop rule.
 - **Policies are simplified.**
-  - The stream rebalance's projections are exact per LEB. The "no per-LEB
-    state" variant, which a device with O(q) RAM would run, gives the
-    same fills (§5.2).
+  - The stream rebalance's projections are exact per LEB. A device with
+    O(q) RAM keeps none, and then cannot see a hosted sub-bucket that has
+    no live slot yet. The "no per-LEB state" variant runs that. At a grow
+    such sub-buckets hardly exist, so it gives the same figures (§5.1,
+    §5.2). Experiment 5 runs it as a second rebalance right after a grow,
+    as after a reboot (§7.6), when 5–11 % of hosted sub-buckets are empty
+    on 4 KB blocks. The data held differs by −1.1 to +0.7 %, each ±1.1–
+    1.7 %: within seed noise.
   - Move-on-full picks its d candidates uniformly and judges them by live
     bytes.
   - Batched moves commit once per home per source, which needs the
     pending set of §7.4.
-- **No time and no wear model.** "Written" is bytes; erases are counted
-  only in §5.2.
+  - Shrink's evacuation (§7.7) is not simulated.
+- **No time and no wear model.** "Written" is bytes. Erases (LEB
+  rewrites) are counted in §5.2 and, for the grow's own rebalance on
+  64 KB blocks, in §5.1; none is turned into wear.
 - **Payload profiles are assumed.** No real application's profile was
   replayed. The mixed-payload gains depend on the size distribution
   (§3.5).
@@ -628,9 +733,13 @@ performance or code size. It would not.
   - With the option off, `id_to_bucket()` stays `id % n` byte for byte.
   - With it on and a store without the feature bit, the cost is one flag
     test before the same division (§5.6). The read path is unchanged.
-  - A store with the bit reads 32 B more of each home header: +8 µs per
-    get, and a header read that the slot index skips today on its writes
-    and misses at home (§5.5).
+  - A store with the bit reads 32 B more of each home header that a get
+    reads today: +8 µs. A slot-index hit at home reads no header. With
+    the slot index, index-path writes of ids without a cell and misses at
+    home, with the home's cursor known, also read the header, which they
+    skip today: +81 µs (§5.5).
+  - Hosted ids read a second header, and with the slot index they walk.
+    That cost is the design's, not the packaging's: a fork pays it too.
 - **Code size.** The resize code (header kind, ownership, move, policies,
   grow and shrink) is the same in a fork and in an option. A product
   links one or the other, so a fork saves nothing. A product that wanted
@@ -668,9 +777,9 @@ performance or code size. It would not.
 
 | option | hot path | code | RAM | on-flash | verdict |
 |---|---|---|---|---|---|
-| **A. one blob_db, redirect behind Kconfig** (proposed) | unchanged when off, or on a store without the bit; with the bit +8 µs per get at home, +81 µs (+5 %) for a hosted id, +81 µs on slot-index writes and misses at home (§5.5) | +4–7 KiB when on (estimate) | none persistent | a store without the bit stays today's format; the bit is set only by an explicit call, never at format or by a write (§7.1) | **proposed** |
+| **A. one blob_db, redirect behind Kconfig** (proposed) | unchanged when off, or on a store without the bit; with the bit +8 µs per get at home that reads its 16 B header today (a slot-index hit reads none and is unchanged), +81 µs (+4.6 %) for a hosted id; with the slot index, hosted ids walk (≈ 1.86 ms against a 0.48 ms hit), and writes of ids without a cell and misses at home pay +81 µs where the home's cursor is known, since today they read no header (§5.5) | +7–9 KiB when on (estimate) | a fixed static block of about 1.3 KB; none that grows with the store | a store without the bit stays today's format; the bit is set only by an explicit call, never at format or by a write (§7.1) | **proposed** |
 | B. a second, resizable implementation | as A | as A per image; +8.9 KiB if both are linked (the 2026-10-26 core) | as A | its own magic (D1), reformat to switch | rejected: twice the crash-critical code and tests, no gain (§6.1) |
-| C1. a different allocator: one global log plus an id index | ≥ 1 more read per get (the index), 2 appends per update | a new core and a new crash proof | 12 B per blob in RAM (1.2 MB at 100 000 blobs), or an on-flash index with the same resize problem as the buckets | new format | rejected: breaks R2 (bounded reads per op) or P3 |
+| C1. a different allocator: one global log plus an id index | ≥ 1 more read per get (the index), 2 appends per update | a new core and a new crash proof | 12 B per blob in RAM (1.2 MB at 100 000 blobs), or an on-flash index with the same resize problem as the buckets | new format | rejected: breaks R2 (`l1_blob_db.md` §3: get cost independent of database size) or P3 |
 | C2. a FAT or extent allocator | a table walk | new core | bitmap | new format | rejected: a freed bit cannot be reused without erasing its block, and tail waste is about 3 MB at 100 000 blobs (`l1_bucketlog.md` appendix B) |
 | D. an L0 shim: a resizable view under an unchanged blob_db | — | — | — | — | infeasible: UBI writes must rise within a LEB, and a volume reserves its full size, so a shim can neither remap nor thin-provision under an L1 that hashes by `n_pebs` |
 | E. export, format at the new size, import | none | none in blob_db: export and import already exist in the shell. Their own size is not measured; the whole read-only blob_db shell measured +6 664 B (6.5 KiB) on 2026-10-26, before they were added, and import also needs `CONFIG_BLOB_DB_SHELL_ADMIN` | none | ids and the id counter preserved | **keep** as the offline route and the downgrade path (§6.3) |
@@ -685,8 +794,8 @@ survive, and import ignores the bucket count.
 - **Cost:** downtime. Over the DK's UART at 115 200 Bd, a 3.2 MB store
   takes about 13 min to export and about 20 min to import (a derivation,
   not a measurement).
-- **What the format step lacks:** a way to choose the volume size
-  (phase 0, §11).
+- **What the format step lacks:** a way to choose the volume size. Phase
+  0 adds it: a size applied at creation and at every format (§7.3, §11).
 - **After this proposal it stays the way back:** the only route from a
   store with the bit to a build without the feature. For that, export and
   inspect must first enumerate every LEB and honour the ownership rule
@@ -703,18 +812,24 @@ survive, and import ignores the bucket count.
 
 - **Kconfig.** `CONFIG_BLOB_DB_REDIRECT`, `CONFIG_BLOB_DB_MOVE_ON_FULL` and
   `CONFIG_BLOB_DB_RESIZE` as in §6.1. `REDIRECT` and `RESIZE` default n.
-- **Feature bit.** `incompat` bit 3, `REDIRECT`. Bits 0–2 are
+- **Feature bit.** `incompat` bit 3, `BLOB_DB_FEAT_REDIRECT` (`REDIRECT`
+  for short, as `DELTA` names both a Kconfig option and a bit). Bits 0–2 are
   `LARGE_PAYLOADS`, the reserved `PROTECTED` and `DELTA`. It owns no slot
   flag; it changes what a bucket header may be. It must be `incompat`: an
   older build would read a redirected home as unformatted and erase it.
 - **Master header.** It records n0 (today's `n_buckets` field, unchanged
-  in meaning: the homes) and log2 q.
+  in meaning: the homes) and, on a store with the bit, log2 q.
 - **How a store gets the bit: only by an explicit call.**
-  `blob_db_redirect_enable()` performs the upgrade: two master rotations,
-  whose writer side does not exist yet (phase 0, master-log open item 7).
+  `blob_db_redirect_enable()` performs the upgrade: two master rotations
+  through a generic feature-upgrade writer, which does not exist yet. It
+  is phase 0, and open item 7 of master-log
+  (`doc/proposals/2026-10-28-master-log.md`), which may name it
+  `blob_db_feature_enable()`.
   `blob_db_ubi_resize()` makes the call first. A product that wants
   move-on-full without resize makes it once.
-  - A build with `REDIRECT` formats today's store, without the bit.
+  - A build with `REDIRECT` formats today's store, without the bit:
+    `master_format()` leaves the bit out of the features it writes
+    (§7.3).
   - A write never sets the bit. On a store without it, move-on-full and
     the rebalance do nothing.
 
@@ -731,8 +846,10 @@ survive, and import ignores the bucket count.
     use the feature.
   - On 4 KB UBI LEBs (3 968 B) the limit is 1 946 B, against 1 962 B
     today.
-  - Mount repeats the check on every store with the bit, before the D21
-    cap raise (`blob_db.c:1099–1140`). The existing check
+  - Mount repeats the check in `master_accept()` (`blob_db.c:367–414`)
+    for every ok header that carries the bit. That runs before anything
+    is written, so before `recover_compaction()` (`:1070`) and the cap
+    raise of master-log D21 (`:1099–1140`). The existing check
     (`blob_db.c:866–884`) runs before the masters are read and assumes a
     16 B header.
 - **Two counts in RAM.** Today one variable, `st.n_buckets`, is both the
@@ -749,10 +866,11 @@ survive, and import ignores the bucket count.
   §7.3 lists each use. If a refreshed LEB count reached `:528`, the next
   rotation would record it as n0, and every home would move.
 - **Mount.**
-  - On UBI with `RESIZE`, a store with the bit requires n0 ≤ n_lebs ≤
+  - On UBI with `REDIRECT`, a store with the bit requires n0 ≤ n_lebs ≤
     q·n0. It uses every LEB of the volume and persists no count of its
     own, so a master that falls back to an older copy cannot disagree
-    with the volume.
+    with the volume. `RESIZE` gates only the resize calls, so a build
+    without it still mounts a grown store.
   - On flash_area, which cannot resize (its sector count comes from the
     partition size, `blob_db_store_flash.c:79`), mount keeps requiring
     n_lebs = n0, with or without the bit.
@@ -761,9 +879,9 @@ survive, and import ignores the bucket count.
     of that sub-bucket return `-EIO`.
 - **Hosts.** A host is any bucket of the volume, 0 … n_lebs − 1, homes
   included. Buckets n0 and above exist only after a grow.
-- **Stores without the feature (D20).** A build with `REDIRECT` writes a
-  store without the bit as today and never moves anything in it. Older
-  builds keep reading it.
+- **Stores without the feature (master-log D20).** A build with `REDIRECT`
+  writes a store without the bit as today and never moves anything in it.
+  Older builds keep reading it.
 
 ### 7.2 Mapping, header and lookup
 
@@ -784,7 +902,8 @@ survive, and import ignores the bucket count.
   On a `BDBH` home, the bytes after the header are the first slot head,
   which the walk reads next anyway. Then:
   - an id at home walks the home as today;
-  - a hosted id reads the host's 16 B header and walks the host.
+  - a hosted id reads the host's header (16 B, or 48 B when the host is
+    itself a `BDBR` home) and walks the host from its `data_off`.
 
   The walk is unchanged: slots carry the full id, so ids of other
   sub-buckets in the same LEB are skipped by the id compare that exists
@@ -802,31 +921,74 @@ survive, and import ignores the bucket count.
     at its home, which exists only while the id is at home (§7.8).
   - The cost is a header read where today an index-path write or miss
     makes none (§5.5).
-- **Header states.** The header of the home and of the host has three
-  states (CS-10):
+- **Header states.** On a store with the bit, the header of the home and
+  of the host has three states (CS-10; the CS tags are the crash-safety
+  findings of Appendix B). On a store without the bit, any invalid header
+  reads as unformatted and is formatted, as today.
   - valid: `BDBH` or `BDBR` with a good CRC;
-  - absent: erased or invalidated, or a known magic with a bad CRC
+  - absent: erased or invalidated, or the `BDBH` magic with a bad CRC
     followed only by erased bytes;
-  - corrupt: a known magic with a bad CRC, followed by programmed data.
+  - corrupt: any other known magic with a bad CRC. A `BDBR` magic with a
+    bad CRC is always corrupt, whatever follows it.
 
-  The middle case is a torn `format_bucket()`. That is the only header
-  write that is not atomic, and it writes only `BDBH` into an erased LEB.
-  - A corrupt home makes lookups of its ids return `-EIO`. Nothing
+  Two header writes are not atomic.
+  - `format_bucket()` erases the LEB, then writes `BDBH` (on flash_area,
+    and on UBI without atomic replace). A torn write there is the absent
+    case.
+  - `erase_all`'s `invalidate_buckets()` programs MAX(4, MIN(write unit,
+    32)) zero bytes over a live header in place, on flash_area and on UBI
+    without atomic replace (`blob_db.c:4863–4895`). With a 4 B write unit
+    the zeros cover only the magic, so a torn invalidation reads as
+    absent. With a larger unit, a tear can leave the magic intact and the
+    CRC failing over programmed data: a corrupt home. So on a store with
+    the bit and a write unit over 4 B, `invalidate_buckets()` erases the
+    LEB instead of zeroing its header, at one erase per bucket.
+
+  `BDBR` is written only by a home commit, through `compact_commit()`,
+  which is atomic, or repaired at mount by `recover_compaction()` before
+  any lookup. So a torn write never leaves a bad CRC on a `BDBR` header,
+  and formatting one would drop the only record of where its sub-buckets
+  live. Nor does an erase cut as `power_cut.c` cuts it, with one half of
+  the block erased: the 48 B header lies in one half. An erase
+  interrupted with bits left at random can. Today `erase_all` erases LEBs
+  outside `compact_commit()` in two places; on a store with the bit only
+  the second remains:
+  - It reformats home 1 through `bind_root_empty()` and `format_bucket()`:
+    an erase, then a write. On a store with the bit it instead commits
+    home 1's new image, a `BDBH` header and the empty root, through
+    `compact_commit()`, and does so first, before it invalidates
+    anything. A cut in the commit is repaired at mount. A cut afterwards
+    leaves `loc(1)` = 1, so no torn LEB that hosted the root's
+    sub-bucket can stop the store from mounting (CS-1).
+  - `invalidate_buckets()` then erases every other LEB, with a write unit
+    over 4 B. A cut there can leave a corrupt LEB: lookups of its ids,
+    and of the ids it hosts for homes not yet invalidated, return `-EIO`.
+    Mount still succeeds, and a retried `erase_all` clears it.
+
+  A corrupt home, however it arises:
+  - It makes lookups of its ids return `-EIO`. Nothing
     formats it. Today a corrupt header reads as unformatted, and the next
     write formats the bucket. With redirect, that would also orphan every
     sub-bucket the home sends elsewhere.
   - A host's compaction keeps the slots of ids whose home is corrupt,
-    because it cannot judge their ownership. Iterate and the doubt scan
-    read those slots only to raise the id ceiling.
+    because it cannot judge their ownership. The doubt scan reads those
+    slots only to raise the id ceiling. Iterate returns `-EIO` when it
+    reaches a LEB holding such a slot, as it does for a foreign slot.
+    Inspect reports such a LEB with an error, so export writes an
+    `X bucket` record rather than silently dropping those ids.
 - **Limits:**
   - homes never move, so the store can never shrink below n0 + 3 LEBs;
   - a sub-bucket cannot span LEBs, so q · n0 bucket LEBs is the most the
-    store can use, and the u16 table caps a host at bucket `0xfffe`;
+    store can use. The store seam's 16-bit LEB count caps the volume at
+    `0xffff` LEBs, so the highest host is bucket `0xfffb` (LEB `0xfffe`),
+    and `0xffff`, which in the table means at home, never names a
+    bucket;
   - with q = 16, a store with 509 homes can grow to 8 144 bucket LEBs
     (8 147 with the fixed LEBs).
 
   A product that may want to shrink must format at the smallest size it
-  will ever need, and grow.
+  will ever need, and grow. A later format sets the volume back to that
+  size (§7.3), so a reformatted store can shrink again.
 
 ### 7.3 The ownership rule, and every place it applies
 
@@ -852,35 +1014,47 @@ count, or picks a bucket for an id must learn the rule. Line numbers are
 | `bucket_hdr_valid()`, `read_bucket_hdr()` (`:1293`, `:1498`) | `BDBH` only | both kinds, three states (§7.2) |
 | the index cursor in `read_bucket_hdr()` and `bucket_cursor()` (`:1504–1507`, `:1752–1759`) | stands for a valid header | never stands for a home's header on a store with the bit (§7.2) |
 | `BLOB_DB_BUCKET_DATA_OFF` (16 uses in `blob_db.c`, 3 in `blob_db_inspect.c`) | a constant | `data_off` of the header just read |
-| "unformatted → format" in `update_impl` (`:3899`), `seg_write_chunk` (`:3211`), `index_commit` (`:3459`) | formats an invalid header | formats only an absent header, never a `BDBR` or corrupt one |
+| "unformatted → format" in `update_impl` (`:3899`), `seg_write_chunk` (`:3211`), `index_commit` (`:3459`) | formats an invalid header | on a store with the bit, formats only an absent header, never a `BDBR` or corrupt one; without the bit, as today |
 | `write_impl()` (`:4633`), and any caller that staged data in the sector buffer | — | after a move-on-full, re-resolve `loc(id)` and stage again (§7.4) |
-| maintain: `maint_reset()` (`:4961`), the preformat loop and its root (`:4974–5001`, flash_area) | `% n`, `< n`; formats an invalid header | n_lebs; formats only an absent header; the root is `loc(1)` |
-| `compact_bucket()` (`:2672`) | keeps the latest version of every id | keeps only owned ids, reading the table of each foreign home represented in the LEB; keeps the slots of ids whose home is corrupt and the pending copies of a batch (§7.4); a home keeps its table |
-| `for_each_live_slot()`, count, iterate (`:4261`, `:4336`, `:4374`) | buckets 0 … n−1 | every LEB, owned slots only; a move refuses a LEB that ends foreign or holds an unresolved delta chain (CS-10) |
-| mount's root check (`:1162–1210`), `bind_root_empty()` (`:4829`), `erase_all`'s root skip (`:4915`) | bucket `1 % n`; formats it if the root is missing | `loc(1)` with n0; appends an empty root there if missing; never formats a valid or corrupt LEB (CS-1) |
+| maintain: `maint_reset()` (`:4961`), the preformat loop and its root (`:4974–5001`, flash_area) | `% n`, `< n`; formats an invalid header | n_lebs; on a store with the bit, formats only an absent header; the root is `loc(1)` |
+| `compact_bucket()` (`:2672`) and `build_compacted_image()` (`:2489–2493`), which writes the compacted header | keeps the latest version of every id; writes a `BDBH` header, CRC over 16 B | keeps only owned ids, reading the table of each foreign home represented in the LEB; keeps the slots of ids whose home is corrupt and the pending copies of a batch (§7.4); a home keeps its kind and table, with the CRC over the table and slots from `data_off` |
+| `for_each_live_slot()` and iterate (`:4261`, `:4374`) | buckets 0 … n−1 | every LEB, owned slots only; iterate returns `-EIO` at a LEB holding a slot whose home is corrupt, never skips it (§7.2) |
+| count (`:4336`) | buckets 0 … n−1; it has no error to return | every LEB, owned slots only; it does not count a slot whose home is corrupt, and leaves it to iterate to report, as it does a foreign slot today (`blob_db.h:390–392`) |
+| mount's root check (`:1162–1210`) | bucket `1 % n`; binds an empty root if it is missing | `loc(1)` with n0; if the root is missing, appends an empty root there, formatting that LEB only if its header is absent; never formats a valid or corrupt LEB (CS-1) |
+| `erase_all` (`:4897`, root skip `:4915`) and `bind_root_empty()` (`:4827`) | invalidates every bucket but `1 % n`, then reformats that bucket and binds an empty root | on a store with the bit, first rewrites home `1 % n0` as `BDBH` holding only the empty root, through `compact_commit()` (§7.2), which drops its table, so `loc(1)` = 1; then invalidates every LEB but that home, both kinds and corrupt ones. The skip is always the home, never `loc(1)`. Without the bit, as today over every LEB |
 | doubt scan `scan_bucket()` (`:685`, loop at `:1084`) | `BDBH` buckets 0 … n−1 | every LEB, both kinds; unowned slots may only raise the ceiling (otherwise ids could be reused) |
 | `scratch_sealed_bucket()` (`:2744–2776`), `recover_compaction()` (`:2796–2825`) | bound by `n_buckets`, `BDBH` images | every LEB, both kinds (CS-3) |
 | `seg_sweep()` (`:3315`, loop at `:3330`) | buckets 0 … n−1 | every LEB; checks ownership before tombstoning a segment (CS-6) |
-| `invalidate_buckets()` for `erase_all` (`:4863`) | `BDBH` buckets 0 … n−1 | every LEB, both kinds |
-| `format_whole_store()`, `blob_db_format()` (`:4753`, `:5085`) | the opened size | every LEB of the volume; n0 = LEBs − 3 at format; refreshes n_lebs after a resize (CS-7) |
+| `invalidate_buckets()` for `erase_all` (`:4863`) | `BDBH` buckets 0 … n−1, header zeroed in place unless replace is atomic | every LEB, both kinds; on a store with the bit and a write unit over 4 B, erased instead of zeroed (§7.2); otherwise as today |
+| `format_whole_store()`, `blob_db_format()` (`:4753`, `:5085`) | the volume as opened, at whatever size it has | erases every LEB; on UBI then sets the volume to the format size through phase 0's `blob_db_store_resize()`, and only then writes the masters, so n0 = format size − 3. The format size is the configured size, or a parameter of the call; a grown size is never kept. A cut before the masters leaves an erased volume, as a cut in today's format does. n_lebs is refreshed after a resize (CS-7), and the slot index is reset with the new n0 (the slot-index row) |
 | `store_open_and_validate()` (`:862`) | `n_buckets = n_pebs − 3` | sets n_lebs only; n0 comes from the master |
-| `master_write_sector()` (`:528`) | writes `st.n_buckets` | writes n0, never n_lebs |
-| master check (`:389`) | `n_buckets == n_pebs − 3` | on UBI with `RESIZE`, n0 ≤ n_lebs ≤ q·n0; otherwise as today (§7.1) |
-| slot index (`blob_db_slot_index.c:74–77`; `blob_db_sidx_reset()` at `:910`, `:4756`, `:4912`) | `id % n` cells, every bucket | `blob_db_sidx_reset(n0)`: homes only, strict filter (§7.8) |
-| inspect (`blob_db_inspect.c:76`, `:95`; `blob_db_core_state_get()` `:4407`) | `n_buckets`, buckets 0 … n−1 | `n_buckets` = n0, `n_sectors` = the LEB count; every LEB, owned slots only |
+| `master_write_sector()` (`:528`) | writes `st.n_buckets` | writes n0, and log2 q on a store with the bit; never n_lebs |
+| `master_format()` (`:644`) | writes every `incompat` feature the build knows | the same less `BLOB_DB_FEAT_REDIRECT`: a format never sets the bit; only `blob_db_redirect_enable()` does (§7.1) |
+| `master_accept()`'s feature check (`:371–383`) | refuses a bit outside `BLOB_DB_BUILD_INCOMPAT`, naming a known feature the build is configured without | `REDIRECT` joins `BLOB_DB_LIB_INCOMPAT`, and `BLOB_DB_BUILD_INCOMPAT` under `CONFIG_BLOB_DB_REDIRECT`, with its own "configured without" message |
+| master check (`:389`) | `n_buckets == n_pebs − 3` | on UBI with `REDIRECT` and the bit, n0 ≤ n_lebs ≤ q·n0; otherwise as today (§7.1) |
+| slot index (`blob_db_slot_index.c:74–77`; `blob_db_sidx_reset()` called at `blob_db.c:910`, `:4756`, `:4912`) | `id % n` cells, every bucket | `blob_db_sidx_reset(n0)`: homes only, strict filter (§7.8). At mount (`:910`), once the master is loaded. In `format_whole_store()` the early call (`:4756`) becomes `blob_db_sidx_reset(0)`, which leaves the index off, so a failed erase leaves no cells; `blob_db_sidx_reset(n0)` follows `master_format()`, before `bind_root_empty()`. `erase_all` (`:4912`) keeps n0 |
+| inspect (`blob_db_inspect.c:76`, `:95`; `blob_db_core_state_get()`, `blob_db.c:4407`) | `n_buckets`, buckets 0 … n−1 | `n_buckets` = n0, `n_sectors` = the LEB count; every LEB, owned slots only; a LEB holding a slot whose home is corrupt is reported as an error |
 | shell export and import (`blob_db_shell_xfer.c:239–268`, `:420–450`) | buckets 0 … n−1, latest-wins per bucket | every LEB, owned slots only; import's "empty store" check covers hosts |
-| shell (`blob_db_shell.c:111–115`, `:197`, `:237–241`, `:328–340`, `:401`, `:408`, `:469`) | capacity, stats, the listing and `bucket <bid>` bounded by `n_buckets`; a bucket's sector printed as `bid + n_sectors − n_buckets` | bounded by the LEB count; sector `bid + 3`; prints `loc(id)` |
+| shell (`blob_db_shell.c:111–115`, `:197`, `:237–241`, `:271–273`, `:328–340`, `:401`, `:408`, `:469`) | capacity, stats, the listing and `bucket <bid>` bounded by `n_buckets`; the ids-per-bucket mean divided by it; a bucket's sector printed as `bid + n_sectors − n_buckets` | bounded by the LEB count, and the mean divided by it; sector `bid + 3`; prints `loc(id)` |
+| `app_diag`'s `diag scan` (`app_diag/src/diag_shell.c:292`) | buckets 0 … `n_buckets` − 1 | every LEB (`n_sectors` − 3) |
 
 ### 7.4 The move
 
 Moving sub-bucket (h, u) from A (its home or a host) to B (a host, or home)
 runs under the blob_db lock:
 
-0. **Check that h's new image fits.** It holds h's live slots kept under
-   the old table, plus 2q B if h becomes `BDBR`, plus the copies when
-   moving home. It must fit the LEB less what the scratch seal needs.
-   Otherwise refuse the move with no I/O. Policies skip such candidates,
-   as the simulation's `table_ok()` does.
+0. **Check, before writing anything.** Refuse the move if a LEB it would
+   compact cannot be compacted: B (step 1), h (step 3), and A when moving
+   home from a host. That is a LEB whose log ends at a foreign slot
+   (`bucket_image_ends_foreign()`, `blob_db.c:1417`; `l1_bucketlog.md`
+   §3.4), holds a DELTA chain that does not resolve (`:2469`), holds
+   programmed bytes more than one slot span past the end of its log
+   (`compaction_may_drop_tail()`, `:2511–2531`), or has a corrupt header
+   (CS-10). Then check that h's new image fits. It holds
+   every slot h keeps under the rule of §7.3, plus 2q B if h becomes
+   `BDBR`, plus the copies when moving home, and must fit the LEB less
+   what the scratch seal needs. Policies skip refused candidates, as the
+   simulation's `table_ok()` does.
 1. **Clean and make room in B.** If B holds any slot of an id in (h, u),
    or has too little room for the sub-bucket's live bytes, compact B once,
    dropping unowned slots. Step 1 is required even without power cuts:
@@ -895,8 +1069,11 @@ runs under the blob_db lock:
    until step 3.
 3. **Commit.** Rewrite home h through `compact_commit()`, which is atomic
    on every backend: `ubi_leb_change()`, or the scratch-seal protocol. The
-   new image carries the new table and h's own live slots, judged under
-   the old table.
+   new image carries the new table and every slot h keeps as a compaction
+   would (§7.3): its own ids still at home under the old table, the
+   foreign sub-buckets it hosts under their homes' tables, and any
+   batch's pending copies. Its builder applies compaction's tail check
+   (`compaction_may_drop_tail()`), as step 0 did.
    - Moving away from h drops (h, u)'s slots.
    - Moving home adds the copies to the image itself. There are no
      appends into h: the crash model shows that appending them first
@@ -914,10 +1091,15 @@ then names B, the sub-bucket is lost. Two ways to batch safely:
 - or **keep the batch's pending (h, u) → B set in RAM**, one entry per
   move of the batch, and have every compaction keep those ids' newest
   slots until the commit. Re-verify the copies just before a deferred
-  commit.
+  commit. The set has a fixed size (§7.5). When it is full, the homes
+  touched so far commit, which ends the batch, and the source continues
+  in a new one. That can add home rewrites beyond the one per home per
+  source that §5.1's figures assume.
 
 A batch never spans calls: a call that moves commits everything it moved
-before it returns, so ordinary writes never meet pending copies.
+before it returns, so ordinary writes never meet pending copies. A move
+home is never batched: it commits on its own, as each move of
+move-on-full does. The crash model's batches hold only moves to hosts.
 
 - The crash model checks both. A batch without the pending set fails on
   998 and 1 000 of 1 000 seeds; with it there is no violation (§8).
@@ -936,15 +1118,18 @@ not yet shown in code.
 - Moving home builds h's image in the sector buffer and streams (h, u)'s
   slots into its tail. A walk of A for each id would be too slow, so
   moving home from a host first compacts that host: each id of (h, u)
-  then has exactly one slot there, and one walk streams them all. With
-  `BLOB_DB_DELTA`, the DELTA cache can hold A's image instead.
+  then has exactly one slot there, and one walk streams them all. The
+  DELTA cache cannot hold A's image instead: every compaction overwrites
+  it (`blob_db.c:2684–2686`).
 - A move-on-full runs inside a write. `write_impl()` and any caller that
   staged data in the sector buffer re-resolve `loc(id)` and stage again
   before appending.
 
-**If a move fails or is cut,** the table still names A. B's copies are
-unowned and are dropped by B's next compaction, or by step 1 of a retry.
-Mount needs no per-move state (§8).
+**If a move fails or is cut before its commit,** the table still names A.
+B's copies are unowned and are dropped by B's next compaction, or by
+step 1 of a retry. A cut or failure during step 3 leaves h old or new
+(§8); a failure inside `compact_commit()`'s window wedges the store until
+a remount completes the commit, as today. Mount needs no per-move state.
 
 ### 7.5 When moves run: the policies
 
@@ -958,9 +1143,10 @@ read three or four times.
   - H = (C − D) / (n0 · m), the rounds of ids until the store is full
     again.
 - **Inflow is known without a table.** The next id is the id ceiling, so
-  the next H rounds go to sub-buckets u = r, r + 1, … of every home
-  (r = next_id / n0). Each round adds about m bytes to one u. So q
-  numbers give each sub-bucket's expected inflow.
+  the next H rounds go to sub-buckets u = r mod q, (r + 1) mod q, … of
+  every home (r = next_id / n0), wrapping when H > q. Each round adds
+  about m bytes to one u. So q numbers give each sub-bucket's expected
+  inflow.
 - **Projection.** A LEB's projected load is its live bytes plus the
   inflow of the sub-buckets it serves. Its target is its capacity (the
   projections sum to C). Pass 2 totals the excess E above target and the
@@ -980,14 +1166,16 @@ read three or four times.
 - **Strict acceptance matters.** The sub-buckets a destination takes are
   the ones that receive the next ids. A destination filled past its target
   fills up early, not late.
-- **RAM.** A fixed static block, reserved whenever `REDIRECT` is on:
-  - q inflow values, the cursor, the pass, E_left and R_left;
-  - the projections of the 8-LEB window;
-  - the source's sub-bucket list, bounded (for example to 64 entries),
+- **RAM.** A fixed static block, reserved whenever `REDIRECT` is on,
+  about 1.3 KB (an estimate):
+  - q inflow values, 64 B; the cursor, the pass, E_left and R_left, 16 B;
+  - the projections of the 8-LEB window, about 48 B;
+  - the source's sub-bucket list, bounded to 64 entries (about 770 B),
     with a re-read of the source when it overflows;
-  - the batch's pending set (§7.4).
+  - the batch's pending set (§7.4): 64 entries of 6 B, about 390 B. A
+    source with more moves commits and starts a new batch.
 
-  It is O(q), and it is lost at a reboot (§7.6).
+  It does not grow with the store, and it is lost at a reboot (§7.6).
 - **The per-LEB projection.** The simulation keeps one per LEB. A device
   recomputes it from flash when the cursor reaches the LEB. The gap is a
   hosted sub-bucket with inflow but no live slot yet: it is visible only
@@ -996,10 +1184,14 @@ read three or four times.
     cannot live in the sector buffer, which every pass and every move
     uses;
   - re-read the home tables;
-  - accept the error. The simulation's "no per-LEB state" variant
-    measures it: the same fills and writes, within noise (§5.2).
+  - accept the error.
 
-  The proposal is to accept the error.
+  The proposal is to accept the error. At a grow it hardly arises: right
+  after a full fill almost no hosted sub-bucket is empty, so the
+  simulation's "no per-LEB state" variant gives the same figures (§5.1,
+  §5.2). It arises at a second rebalance right after a grow, as after a
+  reboot, when 5–11 % of hosted sub-buckets are empty on 4 KB blocks.
+  Experiment 5 finds no difference there beyond seed noise (§5.7).
 - **I/O.**
   - A pass reads each LEB whole into the sector buffer: about 1.1 ms per
     4 KB LEB, 2.2 s for 2 038 LEBs; about 16.5 ms per 64 KB LEB, 1.9 s
@@ -1016,24 +1208,33 @@ read three or four times.
   compacting L, which today is `-ENOSPC`.
 - **Destination.** It picks d = 4 random LEBs other than L. The emptiest
   one, relative to its capacity, is the destination.
-  - Emptiness is live bytes, as simulated. A walk of each candidate
-    applies latest-wins, and ownership costs one 48 B table read per
-    distinct foreign home in it.
-  - The candidates are walked, never read whole, so L's image stays in
-    the sector buffer.
+  - Emptiness is live bytes, as simulated. Once L's totals are taken
+    (below), each candidate is read whole into the sector buffer and
+    judged on the image in RAM, as compaction judges a LEB: latest-wins,
+    and one 48 B table read per distinct foreign home. That is about
+    1.1 ms per 4 KB candidate and 16.5 ms per 64 KB one. A walk of slot
+    heads would need a set of the ids seen, or a read per comparison
+    (`l1_bucketlog.md` §5.4).
   - The physical fill (the write cursor) would be cheaper, but it is not
     what was simulated.
 - **What moves.** The largest sub-bucket served by L that fits there and
   leaves the destination emptier than L. The pending write counts if it
   belongs to that sub-bucket.
-  - Its bytes come from L's image, just compacted and still in the sector
-    buffer.
-  - The per-sub-bucket totals are bounded by the slots a LEB can hold
-    (about 49 on 4 KB) and fit on the stack. Above a bound, a second pass
-    over the image does instead.
+  - The per-sub-bucket totals come from L's image, just compacted, before
+    anything else uses the sector buffer.
+  - The copies are then streamed from L's flash, as in §7.4, because
+    step 1's compaction of the destination and the home commit both
+    reuse the sector buffer. L was just compacted, so each id of the
+    sub-bucket has one slot there, and one walk streams them.
+  - The totals are bounded by the slots a LEB can hold: about 49 with
+    64 B payloads, up to 247 with the smallest (16 B) slots on 4 KB, and
+    about 4 090 on 64 KB. A fixed bound (64 totals, 512 B of stack) holds
+    them. Above it, L is read again once the destination is chosen, and
+    a second pass over its image picks the sub-bucket.
 - **Then** it commits and retries the append once. If nothing fits, the
   result is `-ENOSPC` as today.
-- **RAM.** O(1) beyond those totals.
+- **RAM.** Nothing beyond those totals: the candidates use the sector
+  buffer.
 - **Latency.** Today the worst case of a write is one LEB rewrite. With
   move-on-full it is four:
   - the compaction of L;
@@ -1041,11 +1242,18 @@ read three or four times.
   - the home commit;
   - a second compaction of L when the sub-bucket moved is not L's own.
 
-  On top come d candidate walks and their table reads. On the DK's 64 KB
+  On top come the d candidate reads (about 66 ms on 64 KB) and their
+  table reads. On the DK's 64 KB
   NOR, an image program takes about 0.8 s (12.2 µs per byte in the DK
-  flash model), and an erase up to a second (`blob_db.h:510–511`).
+  flash model), and an erase about 1.1 s (1.096 s in the model;
+  `blob_db.h:510–511` says up to a second).
   - With UBI's atomic replace, four image programs take about 3.2 s while
-    UBI's free pool lasts, plus an erase per LEB beyond it.
+    UBI's free pool lasts.
+  - The pool is UBI's erased free blocks: on a volume that takes the
+    whole device, today's default, the 4 spare LEBs
+    (`lib/blob_db/Kconfig:131`). Without `blob_db_maintain()` calls it
+    stays empty, and every rewrite erases a
+    block first (`blob_db.h:518–523`): about 7.6 s.
   - Through the scratch protocol, 12 erases and up to 8 image programs
     take up to about 20 s.
 
@@ -1059,14 +1267,18 @@ read three or four times.
 | when | a resize, or `blob_db_rebalance()` on request | a write that finds its LEB full |
 | what it fixes | a grow's new LEBs are empty, and every old LEB is full at once | the imbalance of mixed sizes, and drift under churn |
 | alone | erodes under churn (§5.4) | cannot use new LEBs when all old LEBs are full (§5.1, 64 B: 1.00×) |
-| RAM | a static O(q) block | O(1) beyond L's per-sub-bucket totals |
+| RAM | a fixed static block of about 1.3 KB | L's per-sub-bucket totals (512 B of stack); the candidates use the sector buffer |
 
 Both are proposed; the measurements in §5 are for the pair.
 
 **`blob_db_rebalance(budget)`** runs the stream rebalance in steps, under
-the lock, until `budget` LEB rewrites are spent. It commits everything it
-moved before it returns, so a step is at most one source's moves and their
-commits. A cut between steps leaves a valid store with fewer moves done.
+the lock. Before each move it checks that the rewrites spent plus the
+commits owed stay below `budget`. A move costs at most 2 rewrites: B's
+step-1 compaction and the home commit or, moving home, the host's
+compaction and the home commit. The call commits everything it moved
+before it returns, and the current source resumes in the next call, so a
+call rewrites at most `budget` + 1 LEBs. A cut between calls leaves a
+valid store with fewer moves done.
 `blob_db_maintain()` is not used, because its contract bounds a step to one
 erase (`blob_db.h:510–511`, `:526–528`, `:551–553`). A move erases up to 2
 blocks with atomic replace, or 6 through the scratch protocol.
@@ -1079,7 +1291,9 @@ would strand LEBs after a cut. Under the blob_db lock:
 1. **Validate, changing nothing.** Refuse unless:
    - target ≥ n0 + 3;
    - target ≤ q · n0 + 3;
-   - target − 3 ≤ `0xfffe`;
+   - target ≤ `0xffff`, the store seam's 16-bit LEB count (so the
+     highest host is bucket `0xfffb`, below the `0xffff` "at home"
+     entry);
    - the device keeps `BLOB_DB_UBI_SPARE_LEBS` free. The spares are
      blob_db's own pool for replaces.
 2. **Bit.** If the store lacks `REDIRECT`, call `blob_db_redirect_enable()`
@@ -1089,12 +1303,31 @@ would strand LEBs after a cut. Under the blob_db lock:
    store.
 3. **Resize.** `ubi_volume_resize(vol, target)`. It is atomic, and the new
    LEBs read erased. Do not erase them: UBI has purged any stale copy.
-4. **Refresh** n_lebs and the data size (CS-7). n0 does not change.
+4. **Refresh** n_lebs and the data size (CS-7). n0 does not change. Any
+   unfinished budgeted rebalance is discarded: its projections assume
+   the old size.
 5. **Rebalance.** Run the stream rebalance at once, or leave it to
-   `blob_db_rebalance()`. Until it runs, the new LEBs simply sit empty.
+   `blob_db_rebalance()`. Until it runs, only move-on-full puts data on
+   the new LEBs, one sub-bucket per write that finds its LEB full; with
+   `CONFIG_BLOB_DB_MOVE_ON_FULL=n` they stay empty.
 
 A cut after step 3 leaves a larger volume with nothing on its new LEBs:
 valid, and the next mount uses them.
+
+**How long.** On the DK's 118-LEB store, the rebalance of a +10 to +100 %
+grow rewrites 128–157 LEBs and copies 8–38 % of the 7.5 MB held (§5.1).
+
+- With UBI's atomic replace, about 2–3 min while UBI's free pool keeps up
+  (0.8 s per rewrite), and about 4–6 min once each rewrite must erase a
+  block first (1.9 s). The pool keeps up while the device has erased
+  blocks outside the volume, or when `blob_db_maintain()` runs between
+  budgeted `blob_db_rebalance()` calls, which then pays the erases.
+- Through the scratch protocol, about 11–13 min (three erases and two
+  programs per rewrite).
+- The passes add about 2 s of reads each.
+
+Run at once, all of it is under the blob_db lock. `blob_db_rebalance()`
+spreads it over calls of a bounded budget (§7.5).
 
 **After a reboot.** The rebalance's progress is in RAM and is lost.
 
@@ -1107,27 +1340,60 @@ valid, and the next mount uses them.
 ### 7.7 Shrink (UBI)
 
 Shrinking to T LEBs. T counts volume LEBs, and a host is a bucket number,
-so LEB T is bucket T − 3. T ≥ n0 + 3.
+so LEB T is bucket T − 3. T ≥ n0 + 3. The whole call runs under the
+blob_db lock, as a grow's rebalance run at once does: no write, format or
+other resize runs between its steps, and writes wait until it returns.
+None of its moves targets a bucket ≥ T − 3 (CS-8).
 
-1. **Evacuate.** Move every sub-bucket hosted in a bucket ≥ T − 3
-   somewhere below it, or home, with the same moves. If there is not
-   enough room, stop with `-ENOSPC`. The committed moves stay, and the
-   store is valid and still its old size.
-2. **Verify.** In one locked section, read all n0 home tables and confirm
-   that no host entry is ≥ T − 3, that is, none names a LEB ≥ T. That is
-   n0 reads of 48 B, 81 µs each: about 41 ms for 509 homes. A policy must
-   not target buckets ≥ T − 3 while the call runs (CS-8).
-3. **Erase.** `blob_db_store_erase()` over each LEB ≥ T. On UBI that is
+1. **Read the tables.** Read all n0 home headers: n0 reads of 48 B,
+   81 µs each, about 41 ms for 509 homes. If one is corrupt, stop with
+   `-EIO` before moving anything: its table is unknown, and its ids'
+   slots may lie in the LEBs being given back (§7.2). Also read the
+   header of every LEB ≥ T that a table names, at most one read each. If
+   one is corrupt or cannot be read, stop with `-EIO` too: its slots are
+   unknown, and the LEB is being given back. A LEB ≥ T that no table
+   names holds nothing owned, whatever its header, and step 4 erases it.
+2. **Evacuate.** Move every sub-bucket hosted in a bucket ≥ T − 3 below
+   it, or home, with the moves of §7.4. Destinations are chosen as in the
+   stream sweep (§7.5), restricted to buckets below T − 3. Every bucket
+   ≥ T − 3 is a source that must shed everything it hosts: its target is
+   zero, and it does not share a shortfall with other sources. This
+   policy was not simulated.
+   - A sub-bucket with no live slot does not show in its host's contents
+     (§7.5). A second pass over the home tables finds every entry still
+     ≥ T − 3. Under the lock, after the sweep, each of them is such a
+     sub-bucket, so it has nothing to copy: it moves home by a home
+     commit that changes only the table.
+   - A refused candidate is skipped, as in §7.4, and the next is tried,
+     home included. If no candidate accepts a sub-bucket, because every
+     one is refused (§7.4 step 0) or short of room, stop with `-ENOSPC`.
+     If a move fails in any other way (an I/O error, a copy that fails
+     its read-back, a wedge inside `compact_commit()`), stop with that
+     error. Either way the second pass does not run, the committed moves
+     stay, and the store is valid and still its old size.
+3. **Verify.** Read the n0 home tables once more and confirm that no host
+   entry is ≥ T − 3, that is, none names a LEB ≥ T. If one does, which
+   only a defect can cause, or a home reads as corrupt, stop with `-EIO`
+   before erasing anything.
+4. **Erase.** `blob_db_store_erase()` over each LEB ≥ T. On UBI that is
    `ubi_leb_erase()` (`blob_db_store_ubi.c:460–483`), not
    `ubi_leb_unmap()`. An unmapped LEB comes back with its old contents at
-   the next attach, and a cut before step 4 would leave hosts' stale
+   the next attach, and a cut before step 5 would leave hosts' stale
    headers inside the volume.
-4. **Resize.** `ubi_volume_resize(vol, T)`, which is atomic.
-5. **Refresh** n_lebs.
+5. **Resize.** `ubi_volume_resize(vol, T)`, which is atomic.
+6. **Refresh** n_lebs and the data size (CS-7). n0 does not change.
 
-A cut between steps 3 and 4 leaves erased LEBs at the end of a volume that
+On every exit, success or error, the call discards the stream's progress
+(§7.5), so the next `blob_db_rebalance()` starts again from pass 1, as
+after a reboot. A shrink ends any unfinished budgeted rebalance.
+
+A cut between steps 4 and 5 leaves erased LEBs at the end of a volume that
 is still larger: valid, and a retry finishes. The LEBs given back go to the
 device's free pool for another volume.
+
+A format, a factory reset's or `AUTOFORMAT_ON_CORRUPT`'s included, sets the
+volume back to the configured size (§7.3), so a grown store that is
+reformatted can shrink again.
 
 ### 7.8 Slot index
 
@@ -1141,8 +1407,18 @@ u32 offset. Under redirect, the verified rules are:
 - **Strict filter.** `note` and `learn` skip any id with
   `id % n0 != bid`, so a home that hosts foreign sub-buckets indexes only
   its own ids. Without the filter, 39/1000 seeds fail in the crash model.
-- **Table changes forget the home.** Every table change rewrites h, whose
-  rebuild purges h's cells. Moving home never appends into h (§7.4).
+- **Table changes re-index the home.** Every table change rewrites h, and
+  h's re-index after the commit (`blob_db.c:2717–2730`) leaves a cell
+  only for an id in h's new image. Without CLOCK it forgets the bucket and
+  notes the image again; with CLOCK it refreshes the cells that survive
+  and drops the rest (`blob_db_slot_index.c:286–319`). So no cell
+  survives for a sub-bucket that moved away. Moving home never appends
+  into h (§7.4). The crash model runs CLOCK only in its rejected
+  index-over-every-LEB variant. Its CLOCK rebuild purges h's cells, and
+  because a CLOCK note only refreshes an existing cell, it leaves h with
+  none (`crash_model.py:155–164`). That is fewer cells than the code
+  keeps, so that variant's 2 and 40 failures in 1 000 may understate how
+  often an index over every LEB would fail with the code's CLOCK.
 - **A cell at the home may skip the table.** It exists only while the id
   is at home. A home's cursor alone never skips it (§7.2).
 
@@ -1156,10 +1432,13 @@ fail.
   some copies leaves a cell pointing at the copy in B, while the table
   still names A.
 
-The cost is that hosted ids always walk (§5.5). Indexing hosts needs a
-bucket in each cell. A 16-bit bucket and a 16-bit offset fit in the
-cell's 32-bit offset field. Each move must then forget source, destination
-and home (§12).
+The cost is that hosted ids always walk, and after a grow most ids are
+hosted (§5.5): grown on demand (the 4 KB share), the mean get with the
+index rises from 0.48 ms to about 1.67 ms. So a product with the slot
+index needs the index to cover hosts before it resizes. That needs a
+bucket in each cell. A 16-bit bucket and a 16-bit offset fit in the cell's
+32-bit offset field. Each move must then forget source, destination and
+home. Those rules are not yet in the crash model (§11, §12).
 
 ### 7.9 Damage and reverts
 
@@ -1173,12 +1452,15 @@ Redirect adds cross-LEB effects:
 
 - **A reverted home** points back at the old location. The sub-bucket is
   then either lost, if A was compacted since, or served stale.
-- **A reverted host** loses what was copied there.
+- **A reverted host** loses what was copied there, or, if step 1
+  compacted it, serves the older slots of the sub-bucket it held before,
+  bringing deleted ids back.
 
 Proposed for phase 4, which is optional:
 
-- record each host's header generation in the table at commit, 2q B more,
-  and refuse (`-EIO`) a host whose generation is lower;
+- record the low 16 bits of each host's header generation in the table at
+  commit (2q B more), and refuse (`-EIO`) a host whose generation is
+  behind, compared modulo 2^16; or record all 32 bits (4q B);
 - extend damage reporting to every LEB, and report rather than serve a
   reverted LEB that carries or hosts a redirect.
 
@@ -1191,8 +1473,10 @@ loss mode as a residual risk** (short answer, §9).
   never change, moves are "internal reorganization" (`l1_blob_db.md` §2),
   and a get reads at most one more header. The mount documentation
   (`blob_db.h:141–143`, and the `-ENOTSUP` retval at `:165–167`) is
-  amended like `l1_blob_db.md`: "another geometry" applies only to stores
-  without the bit.
+  amended like `l1_blob_db.md`: on UBI, a store with the bit mounts with
+  any bucket-LEB count from n0 to q·n0; any other change of geometry
+  still gives `-ENOTSUP` (another block size, a count outside that range,
+  or any change of count on flash_area).
 - **`blob_db_maintain()` is unchanged.** Its one-erase step stays.
 - **A new header, `<app/lib/blob_db_redirect.h>`.** It holds
   `blob_db_redirect_enable()` and `blob_db_rebalance(budget)` (§7.5).
@@ -1212,19 +1496,31 @@ loss mode as a residual risk** (short answer, §9).
     lives at loc(i)".
   - The export `H` line gains a field for the LEB count beside
     `buckets=`.
+  - Every consumer that loops over `n_buckets` loops over the LEB count
+    instead: the shell, export, `app_diag` and the tests (§7.3, §10).
 - **Contracts and documents to amend:**
   - `l0_flash.md` §2 and §6, so that `n_pebs` may change, but only through
     an L1-initiated resize;
-  - `l1_blob_db.md`'s "another geometry gives `-ENOTSUP`", which now
-    applies only to stores without the bit;
+  - `l1_blob_db.md`'s "another geometry gives `-ENOTSUP`": on UBI a store
+    with the bit accepts a bucket-LEB count from n0 to q·n0, and every
+    other change still gives it;
+  - `blob_db.h:390–392`, which lists what `blob_db_count()` does not
+    count, gains a slot whose home is corrupt;
   - `doc/impl/l0_backends.md:145–151`, which says the volume takes the
     device's free LEBs less four spares and that its LEB count is
     identical on every boot;
   - the master field comments "must equal the device's"
-    (`blob_db_internal.h:231`, `doc/impl/l1_bucketlog.md:178`, `:245`).
+    (`blob_db_internal.h:231`, `doc/impl/l1_bucketlog.md:178`, `:245`);
+  - the `BLOB_DB_UBI_SPARE_LEBS` help (`lib/blob_db/Kconfig:143–146`),
+    which says a volume keeps the size it was created with;
+  - `blob_db_inspect.h:134`, where `bid` ranges over every bucket LEB,
+    `0 .. n_sectors − 4`, and `:42`, the capacity of a `BDBH` bucket (a
+    `BDBR` home has 2q B less);
+  - `doc/tools/blob_db_export.md:42`, for the new `H` field.
 - **UBI backend.**
-  - A Kconfig or mount parameter for the initial volume size (today: all
-    free LEBs less the spares).
+  - A Kconfig or mount parameter for the volume size, applied at
+    creation and at every format, and overridable per format (today: all
+    free LEBs less the spares, and a format keeps the volume's size).
   - A fix to the comment in `open_volume()`.
   - The damage map of §7.9, in phase 4.
 
@@ -1233,12 +1529,15 @@ loss mode as a residual risk** (short answer, §9).
 **The move is safe at the logical level.** `resize/crash_model.py`
 (`CRASH_RESULTS.md`) is a randomised model:
 
+- a store of n0 = 3 homes with q = 2 sub-buckets each, 3 hosts and 24
+  ids;
 - slot appends and LEB replaces are atomic;
 - a power cut aborts an operation before one of its next primitives, then
   the store mounts, half the time with a doubt scan that refills the slot
   index;
 - after every operation, every id's get and the iterate set are checked
-  against what was acknowledged.
+  against what was acknowledged. Iterate is judged by the ownership rule
+  alone, as the real one would be.
 
 Each run is 1 000 seeds × 400 operations. A cut is armed on 15 % of the
 operations. It fires only if the operation reaches that primitive, so
@@ -1253,7 +1552,7 @@ about 5 % of operations are actually cut in the narrow configuration and
 
 | variant | narrow | wide | what goes wrong |
 |---|---|---|---|
-| the proposed rules: with and without DELTA, with the strict homes-only index (with or without the cell fast path, on reads and writes), with homes as hosts, and with batches that keep their pending set | no violation | no violation | — |
+| the proposed rules: with and without DELTA, with the strict homes-only index (with or without the cell fast path, on reads and writes), with homes as hosts, and with batches of moves to hosts that keep their pending set | no violation | no violation | — |
 | no step 1 | 252 fail | 663 fail | a deleted value comes back |
 | verbatim DELTA copies | 1000 fail | 1000 fail | object unreadable |
 | index over every LEB, keyed as today | 284 fail | 342 fail | stale value after a doubt scan |
@@ -1262,7 +1561,7 @@ about 5 % of operations are actually cut in the narrow configuration and
 | homes as hosts, index not strict | 39 fail | 37 fail | stale value |
 | moving home by appends before the commit | 337 fail | 222 fail | stale value |
 | home compaction keeping only its own ids | 1000 fail | 1000 fail | data lost |
-| home compaction keeping foreign ids unchecked | 1000 fail | 1000 fail | an id is live twice |
+| home compaction keeping foreign ids unchecked | 192 fail | 695 fail | a deleted value comes back |
 | a batch whose compactions drop the pending copies | 998 fail | 1000 fail | data lost: the commit names a host whose copies are gone |
 | the index cursor standing for a home's header on writes | 1000 fail | 1000 fail | a write lands in the home while the table names a host, and is lost |
 
@@ -1274,9 +1573,10 @@ marks such a result `UNEXPECTED`.
 
 - torn bytes inside a slot append, which today's slot CRC and
   `confirm_cursor()` already handle;
-- a torn bucket header from `format_bucket()`. The slot CRC does not cover
-  it; §7.2's rule (bad CRC over erased data is absent) does, and §10 tests
-  it;
+- a torn bucket header, from `format_bucket()`, from `erase_all`'s
+  in-place invalidation, or from an erase interrupted with bits left at
+  random. The slot CRC does not cover it; §7.2's header
+  states do, and §10 tests them;
 - UBI damage and reverts (§7.9);
 - grow, shrink and `erase_all`;
 - large-payload segments;
@@ -1297,10 +1597,12 @@ marks such a result `UNEXPECTED`.
 
 - the resize itself is atomic in UBI;
 - the feature bit lands before any grow (§7.6);
-- shrink verifies every table and erases durably before resizing (§7.7).
+- shrink verifies every table, refusing if one is corrupt, and erases
+  durably before resizing (§7.7).
 
-A cut anywhere leaves either the old volume with valid contents, or the
-new one with erased tail LEBs.
+A cut anywhere leaves a valid store. During a grow it is the old volume,
+or the new one with its tail empty or partly rebalanced. During a shrink
+it is the old volume, its tail possibly erased, until a retry finishes.
 
 **Doubt scan.** Unowned slots can only raise the id ceiling, never lower
 it, so ids are not reused (contract §2).
@@ -1309,36 +1611,43 @@ it, so ids are not reused (contract §2).
 
 | | cost |
 |---|---|
-| Code, `REDIRECT` + `RESIZE` on | **4–7 KiB**, an estimate, not built. An itemised count is about 730 lines: resolver and header kind 110, move 200, ownership in compaction, iterate and scan 110, upgrade and mount 90, resize and UBI seam 120, policies 60, slot index 40. At the 5.3–5.4 B per line that large payloads and the slot index measured, that is about 3.8 KiB. The reviews found work missing from the count: the data offset at 19 sites, DELTA materialisation in the move, segment probing and sweep, inspect and export, the split of the bucket count, the batch's pending set and the header-state rule. For scale, measured on 2026-10-26, when `blob_db.c` had 3 787 lines: the core 8.9 KiB, large payloads +4.3 KiB (4 428 B), the slot index +1.9 KiB (1 964 B). The core has grown since and was not measured again |
-| Code, options off | 0: today's code |
-| RAM | no persistent RAM. A static O(q) block for the rebalance and the batch's pending set (§7.5); move-on-full's per-sub-bucket totals of one LEB on the stack |
+| Code, `REDIRECT` + `RESIZE` on | **7–9 KiB**, an estimate, not built. Itemised in lines of C without comments: phase 1, the format and its readers, about 560 (resolver and header kind 110, ownership in compaction, iterate and scan 110, the enable call and mount 90, slot index 40, the data offset at 19 sites 40, segment probing and sweep 40, inspect and export 60, the n0 / n_lebs split 30, the header states 30, `erase_all`'s root 10); phase 2, the move and its policies, about 600 (the move 200, DELTA materialisation 60, the pending set 40, the stream rebalance and move-on-full 300); phase 3, resize, about 90 (grow and shrink); and phase 0's share, about 50 (the volume size at creation and at format 20, the `blob_db_store_resize()` seam 30), which sits in the UBI backend whatever the options. About 1 300 lines in all. Large payloads and the slot index measured 5.7 and 6.8 B per such line at `501bd3f` (4 428 B over 775 lines, 1 964 B over 287), so 7.2–8.6 KiB: phase 1 3.1–3.7, phase 2 3.3–4.0, phase 3 0.5–0.6, phase 0 0.3. Not counted: the generic feature-upgrade writer that the enable call uses (master-log open item 7), and the index for hosts (§7.8). The second round's count, 730 lines, left out the items the reviews found missing and gave the policies 60 lines. For scale, measured on 2026-10-26, when `blob_db.c` had 3 787 lines: the core 8.9 KiB, large payloads +4.3 KiB, the slot index +1.9 KiB. The core has grown since and was not measured again |
+| Code, options off | today's code, plus phase 0's share in the UBI backend (about 0.3 KiB) |
+| RAM | none that grows with the store. A fixed static block of about 1.3 KB (an estimate) for the rebalance and the batch's pending set, reserved whenever `REDIRECT` is on (§7.5); move-on-full's per-sub-bucket totals of one LEB on the stack, under a fixed bound |
 | Flash capacity | 2q = 32 B per home that redirects (0.8 % of a 4 KB LEB); the payload cap drops by q B (§7.1) |
-| Get | +8 µs at home, +81 µs (+5 %) hosted; +1.6 to +3.5 % on average after a grow; with the slot index, hosted ids walk and index-path writes and misses at home pay +81 µs (§5.5) |
+| Get | +8 µs at home where the get reads the 16 B header today (a slot-index hit at home is unchanged), +81 µs (+4.6 %) hosted; +1.6 to +3.1 % on average after a grow, +4.0 % grown on demand (4 KB share). With the slot index, hosted ids walk: the mean get rises from 0.48 ms to 0.86–1.38 ms after a grow and 1.67 ms grown on demand (4 KB share), until the index covers hosts; index-path writes of ids without a cell and misses at home pay +81 µs where the home's cursor is known, since today they read no header (§5.5) |
 | Writes | each move copies its sub-bucket and rewrites its home: 1.05–1.73× the data per grow on 4 KB and 1.95–3.19× on 64 KB with the pending set, 3.7–9.9× on 4 KB with a commit per move; 6.6× over a life grown on demand (about six erases per LEB); 0.45× / 1.66× to reach 82 % / 98 % fill without a resize (§5) |
-| Write latency | worst case four LEB rewrites instead of one when move-on-full runs: up to about 3.2 s with atomic replace, or 20 s through the scratch protocol, on the DK's 64 KB NOR (§7.5) |
+| Write latency | worst case four LEB rewrites instead of one when move-on-full runs, on the DK's 64 KB NOR: about 3.2 s with atomic replace while UBI's free pool lasts, about 7.6 s once it is empty, or 20 s through the scratch protocol (§7.5) |
 | Mount | unchanged; a doubt scan covers every LEB of the volume |
-| Grow | 2 master rotations once, then 1 counting pass + 1 totals pass + up to 2 sweeps (≈ 2 s of reads each on the DK, plus table reads for foreign homes) + the moves |
-| Shrink | the evacuating moves + n0 header reads (about 41 ms for 509 homes) + one erase per LEB given back |
-| Compatibility | the incompat bit is one-way: builds without `REDIRECT` refuse the store, even after a shrink back to n0. The route back is export, format and import (§6.3). Master-log §4.2 forbids clearing a bit except by a format |
+| Grow | 2 master rotations once, then 1 counting pass + 1 totals pass + up to 2 sweeps (≈ 2 s of reads each on the DK, plus table reads for foreign homes) + the moves: 128–157 LEB rewrites on the DK's 118-LEB store, about 4–6 min (2–3 min while UBI's free pool keeps up, 11–13 min through the scratch protocol) (§7.6) |
+| Shrink | 1 counting pass for the inflow (≈ 2 s of reads on the DK, §7.5) + a read of each LEB given back and of each destination the cursor reaches (at most about one more pass) + the evacuating moves + three reads of the n0 home headers (about 41 ms each for 509 homes) + one erase per LEB given back, all under the lock |
+| Compatibility | the incompat bit is one-way: builds without `REDIRECT` refuse the store, even after a shrink back to n0. A build with `REDIRECT` but without `RESIZE` still mounts a grown store (§7.1). The route back is export, format and import (§6.3). Master-log §4.2 forbids clearing a bit except by a format |
 | Residual risk | until phase 4, a UBI revert of a home or a host can lose or serve stale a whole sub-bucket (§7.9) |
 
 ## 10. Test plan (P8)
 
 - **A test-only pre-redirected format** (in the spirit of
   `BLOB_DB_TEST_MASTER_LOG_CAP`). It formats a store already redirected:
-  some sub-buckets away, hosts beyond n0, homes hosting foreign
-  sub-buckets.
+  some sub-buckets away and homes hosting foreign sub-buckets, and on UBI
+  hosts beyond n0. flash_area requires n_lebs = n0 (§7.1), so there it
+  redirects only to other homes. The raw-partition fault cases run only
+  on flash_area, so they never meet a host beyond n0; the UBI scenarios
+  cover those hosts.
   - Run the existing suite over it: `main.c`, `torn_append`, `power_cut`,
     `foreign_slot`, `delta`, `maint`, `slot_index_clock`, the contract
     suite.
-  - This is the cheapest way to cover every site of §7.3, because a missed
-    site formats a home.
+  - This is the cheapest way to cover every site of §7.3: a missed header
+    or format site formats a home, and a missed loop bound skips hosted
+    ids.
   - The tests that hard-code `id % n` stay valid on unredirected stores
     and need a `loc()` helper in this mode: `main.c`, `foreign_slot.c`,
     `delta.c`, `torn_append.c`, `power_cut.c` and `slot_index_clock.c`.
     Every test that calls `blob_db_inspect_bucket_get()` with `id % n`
     must use `loc()`. `maint.c`'s loops over `info.n_buckets` must loop
-    over every LEB.
+    over every LEB, and so must `main.c`'s inspect loops (`:1658`,
+    `:2642`). `main.c`'s geometry assertions are rewritten for n0 and
+    n_lebs: `:2904` (n_sectors == n_buckets + 3), `:2982` (the capacity of
+    an untouched bucket) and `:2984` (`-EINVAL` at bid n_buckets).
 - **New scenarios,** on UBI unless stated:
   - `lib.blob_db.ubi.redirect`, plus `.large_payloads`, `.slot_index`,
     `.delta`, `.scratch_compaction` (atomic replace off) and
@@ -1348,11 +1657,25 @@ it, so ids are not reused (contract §2).
 - **Power cuts:**
   - at every primitive of a move, on both commit paths, and inside a
     batch before its commits. `power_cut.c` already cuts before every
-    byte of the first 1 024 written and at a stride beyond, plus both ends
-    of every run;
+    byte when an operation writes at most 1 024 B. Beyond that it cuts
+    every ⌈total / 1 024⌉-th byte from the start, plus both ends of every
+    contiguous run, and it cuts every erase with either half left
+    erased;
   - inside `format_bucket()` on flash_area and on UBI with atomic replace
     off, including the root bind of a fresh format: the torn header must
     read as absent and be formatted again;
+  - inside `erase_all` on a store with the bit: the commit of home 1's
+    new image (repaired at mount); with a write unit over 4 B, each
+    invalidating erase, cut with `power_cut.c`'s half-erased tears (the
+    LEB reads valid or absent); and an erase interrupted with bits left
+    at random, through a new tear hook, of a `BDBR` home and of the LEB
+    that hosted the root's sub-bucket (lookups `-EIO`, mount succeeds
+    with the root at home 1, a retried `erase_all` clears it);
+  - inside `erase_all`'s in-place invalidation on a store without the
+    bit, with a write unit over 4 B and the magic left intact: the bucket
+    reads as unformatted and is formatted again, as today. This needs an
+    out-of-order tear hook, because `power_cut.c` cuts byte by byte from
+    the start, which zeroes the magic first;
   - during the upgrade rotations (reuse `master_log.c`);
   - between each step of grow and shrink.
 - **Specific tests:**
@@ -1368,8 +1691,26 @@ it, so ids are not reused (contract §2).
   - a shrink cut after the erase;
   - a grow cut after the resize and before the rebalance, then a reboot;
   - a corrupt home header (lookups `-EIO`, nothing formatted);
+  - a `BDBR` home holding no slots, with a flipped bit outside the magic
+    (in the header's other fields or the table):
+    it reads as corrupt (`-EIO`) and is never formatted;
+  - a shrink with a corrupt home, or with a corrupt or unreadable host
+    beyond the target that a table names, returns `-EIO`, and moves and
+    erases nothing;
+  - a shrink that finds a refused destination skips it and completes;
+  - a shrink after an unfinished budgeted rebalance, then a
+    `blob_db_rebalance()` call, which starts from pass 1;
+  - a shrink whose tail hosts a sub-bucket with no live slot completes,
+    and that sub-bucket's next ids land at home;
+  - `erase_all` on a pre-redirected store, with the root's sub-bucket
+    hosted (also on a host that is itself a home) and other ids at home 1:
+    count() is 1, no id ≥ 2 exists, get(1) is empty;
+  - grow, `blob_db_format()`, then n0 is the configured size − 3 and a
+    shrink to it succeeds;
+  - a grow to more than `0xffff` LEBs is refused;
   - export of a redirected store: every live id exactly once, no `X`
-    records.
+    records; export of a store with a corrupt home: an error for every
+    LEB holding its ids.
 - **The crash model as a property test.** Port `crash_model.py` beside
   `power_cut.c`, driving the real code on `native_sim`.
 
@@ -1377,11 +1718,11 @@ it, so ids are not reused (contract §2).
 
 | phase | content | depends on |
 |---|---|---|
-| **0. Prerequisites, for any L1 rule** | initial UBI volume size (Kconfig or mount parameter) and device access for other volumes; the `blob_db_store_resize()` seam; `l0_flash.md` §2/§6, `l1_blob_db.md`, `l0_backends.md` and the master-field comments amended; the feature-upgrade writer (master-log open item 7) | — |
-| **1. Format and readers** | the `REDIRECT` bit and `blob_db_redirect_enable()`, the `BDBR` header and its three states, the n0 / n_lebs split, `loc()`, the ownership rule at every site of §7.3, the slot index rules and the cursor rule, the pre-redirected test mode. No mover yet: the riskiest part lands and is tested alone | 0 |
+| **0. Prerequisites, for any L1 rule** | a UBI volume size applied at creation and at every format (a Kconfig default, overridable per format) and device access for other volumes; the `blob_db_store_resize()` seam; `l0_flash.md` §2/§6, `l1_blob_db.md`, `l0_backends.md` and the master-field comments amended; the feature-upgrade writer (master-log open item 7) | — |
+| **1. Format and readers** | the `REDIRECT` bit and `blob_db_redirect_enable()`, the `BDBR` header and its three states, the n0 / n_lebs split, `loc()`, the ownership rule at every site of §7.3, the slot index rules and the cursor rule, the pre-redirected test mode. No mover yet: the riskiest part lands and is tested alone | 0's feature-upgrade writer |
 | **2. Move, move-on-full and the rebalance** | the move (§7.4) with the batch's pending set; move-on-full behind `CONFIG_BLOB_DB_MOVE_ON_FULL`; the stream rebalance at the same size, through `blob_db_rebalance()`. Works on flash_area too: this phase alone delivers the capacity gain of §5.3 (on 4 KB flash_area sectors with a payload cap of at most 2 010 B, §7.1) | 1 |
-| **3. Resize** | `blob_db_ubi_resize()`: grow and shrink (§7.6, §7.7), which call the phase-2 rebalance | 2 |
-| **4. Optional** | records commit, host generation in the table, slot index for hosts, damage map for every LEB (§7.9, §12) | 3 |
+| **3. Resize** | `blob_db_ubi_resize()`: grow and shrink (§7.6, §7.7), which call the phase-2 rebalance. For a product with the slot index, also the index for hosts (§7.8), checked in the crash model first | 2, and the rest of 0 |
+| **4. Optional** | records commit, host generation in the table, damage map for every LEB (§7.9, §12) | 3 |
 
 Before phase 2 is accepted, replay a real application's payload profile
 (persondb, kvhash buckets) through the simulation. The gain of §5.3 depends
@@ -1391,9 +1732,10 @@ on it.
 
 1. **Is the capacity gain wanted on its own?** Move-on-full without resize
    takes 4 KB-block stores from 44 % to 82 % usable on the assumed mixed
-   payloads, at 0.45× extra writes. It is phase 2 and needs no UBI change.
-   Real payload profiles decide whether it matters (§3.5). On 4 KB
-   flash_area sectors it needs a payload cap of at most 2 010 B.
+   payloads, at 0.45× extra writes. It is phases 1 and 2, about
+   6.5–7.7 KiB of code (§9), and needs no UBI change. Real payload
+   profiles decide whether it matters (§3.5). On 4 KB flash_area sectors
+   it needs a payload cap of at most 2 010 B.
 2. **q.** q = 16 is proposed; log2 q is in the master, so it can be a
    per-product choice. With the proposed pair, q = 32 holds more on every
    workload: 1.15 / 1.29 / 1.54 / 1.98× against 1.10 / 1.23 / 1.48 / 1.95×
@@ -1408,7 +1750,9 @@ on it.
    the writes of a +10 % grow from 105 % to 25 % of the data. On 64 KB
    blocks it barely helps (195 % → 187 %). It adds a slot kind and a
    second place to read a table.
-4. **Slot index for hosts:** a bucket field per cell (§7.8).
+4. **Slot index for hosts:** a bucket field per cell (§7.8). A product
+   with the slot index needs it before it resizes (§5.5); its rules are
+   not yet in the crash model.
 5. **Damage:** host generations in the table (2q B), and a damage map over
    every LEB: a bitmap of LEBs, or a bounded list (§7.9).
 6. **Downgrade:** a call that moves everything home, rewrites every home
@@ -1419,9 +1763,10 @@ on it.
    It needs the LEB count in use persisted, because the partition no
    longer gives it.
 8. **The rebalance's per-LEB projection on the device** (§7.5). The
-   simulation's "no per-LEB state" variant loses nothing measurable
-   (§5.2), so the proposal is to keep none. A real profile with much
-   churn could change that.
+   simulation's "no per-LEB state" variant loses nothing measurable at a
+   grow (§5.2) or at a second rebalance right after one (Experiment 5,
+   §5.7), so the proposal is to keep none. A real profile with much churn
+   could change that.
 9. **Move-on-full tuning:**
    - its fullness test: live bytes, as simulated, or the cheaper write
      cursor;
@@ -1440,7 +1785,7 @@ on it.
 ## Appendix A. Reproducing the figures
 
 ```
-python3 doc/proposals/resize/sim_resize.py > doc/proposals/resize/RESULTS.md      # 20 seeds, about 5 min on 4 cores
+python3 doc/proposals/resize/sim_resize.py > doc/proposals/resize/RESULTS.md      # 20 seeds, about 3 min on 4 cores
 python3 -I doc/proposals/resize/crash_model.py --seeds 1000                       # narrow, a few minutes
 python3 -I doc/proposals/resize/crash_model.py --seeds 1000 --cap 10 --cut-window 8 --no-enospc-reset   # wide
 sh doc/proposals/resize/measure.sh                                                # needs arm-none-eabi-gcc
@@ -1467,19 +1812,20 @@ separate verifier before it was used.
   replaced by the stream rebalance and move-on-full. The verifier found
   that moves made only at grow time erode under churn, and that d random
   candidates keep most of the gain of a global search in O(1) RAM.
-- **Design (crash safety).** The tags cited in §7 and §10:
+- **Design (crash safety).** The crash-safety findings, with where each
+  is handled:
 
   | tag | finding | where |
   |---|---|---|
-  | CS-1 | the root check must read `loc(1)`, not `1 % n`, and never format a valid or corrupt LEB | §7.3 |
+  | CS-1 | mount's root check must read `loc(1)`, not `1 % n`, and never format a valid or corrupt LEB; `erase_all` skips home 1 and, on a store with the bit, rewrites it through `compact_commit()` before invalidating the rest | §7.2, §7.3 |
   | CS-2, CS-3 | every header site, compaction recovery included, must learn `BDBR` | §7.3 |
   | CS-4 | the slot index rules: homes only, strict filter | §7.8 |
   | CS-5 | copies must be materialised, not verbatim deltas | §7.4 |
   | CS-6 | the segment sweep must cover every LEB and check ownership | §7.3 |
-  | CS-7 | `erase_all` and format must cover every LEB; the RAM geometry must be refreshed after a resize | §7.3, §7.6 |
+  | CS-7 | `erase_all` and format must cover every LEB; the RAM geometry must be refreshed after a resize | §7.3, §7.6, §7.7 |
   | CS-8 | shrink must verify every table, then erase durably | §7.7 |
   | CS-9 | grow takes an absolute target, after the upgrade | §7.6 |
-  | CS-10 | three header states; a move refuses a LEB that ends foreign or holds an unresolved delta chain | §7.2, §7.3 |
+  | CS-10 | three header states on a store with the bit; a move refuses a LEB it cannot compact: one that ends foreign, holds an unresolved delta chain, holds programmed bytes past its log, or is corrupt | §7.2, §7.4 |
   | CS-11 | copies go through `confirm_cursor()` and are read back | §7.4 |
   | CS-12 | the buffer plan of the move | §7.4 |
   | CS-13 | UBI damage and reverts | §7.9 |
@@ -1536,3 +1882,90 @@ one blocking design error and changed:
   - Anchored jump's verdict now gives its real reason.
   - The UBI-revert loss mode is listed as a residual risk.
   - The phase table puts the rebalance in one phase.
+
+**Third round.** The document was reviewed again on the same four
+dimensions, with every finding verified independently. It found no
+blocking error, and changed:
+
+- **Design.**
+  - `erase_all` skips home 1 and reformats it, never `loc(1)`; it would
+    otherwise have kept the root's old value and the ids beside it.
+  - A format sets the volume to the configured size, so a grown store
+    can shrink again after a reformat.
+  - A `BDBR` header with a bad CRC is always corrupt, never absent.
+    `erase_all`'s in-place invalidation erases instead on write units
+    over 4 B.
+  - Shrink refuses when a home is corrupt, and its evacuation is
+    specified.
+  - The grow bound is the 16-bit LEB count. A build without `RESIZE`
+    mounts a grown store.
+  - Move-on-full's buffer plan no longer counts on the sector buffer
+    surviving a compaction.
+  - A move refuses, in step 0, the LEBs it cannot compact. A batch never
+    holds a move home. A rebalance call rewrites at most its budget + 1
+    LEBs.
+  - Iterate and export report, never skip, the slots of a corrupt home.
+    `app_diag`'s scan and the other `n_buckets` loops are listed.
+- **Figures.**
+  - The base get is re-derived from the measured walk share: 1.78 ms,
+    not 1.56; an index hit 0.48 ms, not 0.26.
+  - Hosted ids and their cost are given grown on demand and with the
+    slot index. With the index they are the largest lookup cost, so the
+    index for hosts moves into phase 3 for such products.
+  - The code estimate is itemised by phase: 7–9 KiB, not 4–7.
+  - Move-on-full's latency with UBI's free pool empty (7.6 s), and the
+    time of a grow on the DK.
+  - The simulation gained Experiment 5 (a second rebalance right after a
+    grow), epoch with new ids to new LEBs and hosted shares in Experiment
+    2, and the rewrites of the grow itself. The crash model judges
+    iterate by ownership alone, so the home-rule variants now show data
+    lost or brought back.
+- **Citations.** `master_accept()` for the payload-cap check,
+  `build_compacted_image()`, `power_cut.c`'s cut pattern, `main.c`'s
+  geometry tests, and the amendment list (the spare-LEB help, the inspect
+  header, the export format).
+- **Answers.** The short answer defines its terms first, answers the
+  extra-read question directly, and covers the epoch rules.
+
+**Fourth round.** The revised document was checked section by section
+against `RESULTS.md`, `CRASH_RESULTS.md`, the scripts and the code, and
+every finding was put to a second reviewer who tried to refute it. Of 28
+findings, 27 held, in full or in part. The edits were then checked twice
+more in the same way, and the 14 and then 7 points those checks found are
+folded in below. Changes:
+
+- **Design.**
+  - Shrink reads every home table, and the header of every host it must
+    empty, before it moves anything, refusing a corrupt one up front. A
+    second pass over the tables moves home what is left: sub-buckets with
+    no live slot, which the sources' contents do not show. The whole call
+    runs under the lock, as grow does, so no write or format runs between
+    its steps. A refused destination is skipped; any other failure stops
+    the call. Like grow, it refreshes the data size and discards an
+    unfinished rebalance.
+  - An erase interrupted with bits left at random can leave a `BDBR`
+    header with a bad CRC. On a store with the bit, `erase_all` therefore
+    rewrites home 1 through `compact_commit()` before it invalidates
+    anything else, and a corrupt LEB left by its other erases is cleared
+    by a retry.
+  - The corrupt state and the "never format" rule apply only to stores
+    with the bit; a store without it is formatted as today.
+  - `master_format()` leaves the bit out, and `master_accept()` learns
+    it. A format resets the slot index only once the new n0 is known.
+  - A move's step 0 also refuses a LEB with programmed bytes past its
+    log, as compaction does. Count has no error to return, so it skips
+    a slot whose home is corrupt and leaves it to iterate.
+  - Move-on-full reads its candidates whole into the sector buffer; a
+    walk could not apply latest-wins in the RAM claimed. Neither move
+    can keep an image in the DELTA cache, which every compaction
+    overwrites.
+  - The pending set has a fixed size; a full one ends the batch.
+- **Figures.** The highest host is bucket `0xfffb`. The on-demand hosted
+  share is a 4 KB figure, and is labelled so. Phase 0's code is costed
+  apart from phase 3's, and phase 1 needs only phase 0's upgrade writer.
+  The epoch rule over every LEB is weighed under churn too. The persondb
+  cross-check now prices that file's counters with this model.
+- **Text.** The short answer names `CONFIG_BLOB_DB_RESIZE`, says that a
+  slot-index hit reads no header, and counts the sites of §7.3. The
+  geometry amendments keep every other `-ENOTSUP` case. The slot index's
+  CLOCK rebuild is described as the code does it.

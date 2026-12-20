@@ -29,8 +29,10 @@ mapping is an oracle, not a device rule.
 ## Experiment 1: grow a full store once
 
 Fill with fresh ids until full, grow by k LEBs, fill until full again.
-**holds**: data held when full again ÷ data held when full before (the
-ideal is the growth factor). **fill after**: data ÷ capacity of the
+**holds**: data held when full again ÷ data held when full before. The
+growth factor keeps the fill as it was; a mapping that starts below its
+best fill can exceed it, because the grow also rebalances or because
+new ids go to empty LEBs. **fill after**: data ÷ capacity of the
 grown store when full again. **moved**: bytes whose LEB changed, from
 the grow to the end of the refill (so including the moves move-on-full
 makes during the refill). **written**: moved copies + commit rewrites
@@ -83,6 +85,8 @@ Rehash off its special ratios: +999 LEBs (1.49×): holds 1.49 ±0.00, moved 98 %
 
 Hosted ids (a get reads a second header) and moves at grow time, +10 / +25 / +50 / +100 %: redirect q=16, stream, move-on-full d=4: 0 % of live ids hosted when full before the grow, 10 % / 20 % / 35 % / 53 % after the refill; moved by the rebalance at the grow alone 10 % / 22 % / 37 % / 49 %; redirect q=32, stream, move-on-full d=4: 0 % of live ids hosted when full before the grow, 9 % / 20 % / 34 % / 50 % after the refill; moved by the rebalance at the grow alone 10 % / 15 % / 24 % / 35 %.
 
+The grow itself (its rebalance, before the refill), redirect q=16, stream, move-on-full d=4, +10 / +25 / +50 / +100 %: written 100 % / 100 % / 100 % / 100 % of the 7.99 MB held; 2038 / 2038 / 2038 / 2038 LEB rewrites (commits and room-making).
+
 ### 4 KB blocks, mixed payloads, 2038 LEBs of 3952 B
 
 **holds**
@@ -128,6 +132,8 @@ Hosted ids (a get reads a second header) and moves at grow time, +10 / +25 / +50
 Rehash off its special ratios: +999 LEBs (1.49×): holds 1.44 ±0.08, moved 88 %, 116 over; +2018 LEBs (1.99×): holds 1.95 ±0.08, moved 88 %, 115 over.
 
 Hosted ids (a get reads a second header) and moves at grow time, +10 / +25 / +50 / +100 %: redirect q=16, stream, move-on-full d=4: 2 % of live ids hosted when full before the grow, 23 % / 37 % / 52 % / 64 % after the refill; moved by the rebalance at the grow alone 6 % / 12 % / 19 % / 28 %; redirect q=32, stream, move-on-full d=4: 2 % of live ids hosted when full before the grow, 13 % / 23 % / 36 % / 61 % after the refill; moved by the rebalance at the grow alone 2 % / 2 % / 4 % / 11 %.
+
+The grow itself (its rebalance, before the refill), redirect q=16, stream, move-on-full d=4, +10 / +25 / +50 / +100 %: written 99 % / 109 % / 103 % / 100 % of the 6.60 MB held; 1917 / 2220 / 2115 / 2050 LEB rewrites (commits and room-making).
 
 ### 64 KB blocks, mixed payloads, 118 LEBs of 65392 B
 
@@ -175,6 +181,8 @@ Rehash off its special ratios: +58 LEBs (1.49×): holds 1.44 ±0.04, moved 99 %,
 
 Hosted ids (a get reads a second header) and moves at grow time, +10 / +25 / +50 / +100 %: redirect q=16, stream, move-on-full d=4: 8 % of live ids hosted when full before the grow, 27 % / 41 % / 53 % / 65 % after the refill; moved by the rebalance at the grow alone 8 % / 17 % / 26 % / 38 %; redirect q=32, stream, move-on-full d=4: 5 % of live ids hosted when full before the grow, 28 % / 42 % / 54 % / 67 % after the refill; moved by the rebalance at the grow alone 8 % / 16 % / 25 % / 36 %.
 
+The grow itself (its rebalance, before the refill), redirect q=16, stream, move-on-full d=4, +10 / +25 / +50 / +100 %: written 108 % / 114 % / 120 % / 128 % of the 7.53 MB held; 128 / 136 / 145 / 157 LEB rewrites (commits and room-making).
+
 For a rehash, "over" counts LEBs an ascending in-place pass overfills
 on the way; for the others, LEBs whose final state does not fit.
 
@@ -189,34 +197,37 @@ for a rehash, LEBs the ascending in-place pass overfills on the way
 (as in experiment 1); for the others, LEBs a grow left over capacity
 that were not over before it. **erases per LEB**: LEB rewrites
 (home commits, room-making and forced compactions; copies are
-appends) ÷ final LEBs.
+appends) ÷ final LEBs. **hosted**: share of live ids at the end whose
+LEB is not their home (redirect only).
 
-| mapping | n_max | grows | final fill | mean fill at full | moved | written | over | erases per LEB |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|
-| rehash: id mod n | 2038 | 7 | 44 % ±1 | 46 % | 3.30 | 4.78 | 390 | 1.5 |
-| rehash: id mod n | 1600 | 6 | 45 % ±1 | 47 % | 3.18 | 4.65 | 319 | 1.5 |
-| linear hashing | 2038 | 7 | 48 % ±1 | 44 % | 0.42 | 0.59 | 0 | 0.2 |
-| linear hashing | 1600 | 6 | 40 % ±1 | 43 % | 0.45 | 0.54 | 0 | 0.1 |
-| jump hash | 2038 | 7 | 38 % ±1 | 38 % | 0.61 | 0.82 | 8 | 0.1 |
-| jump hash | 1600 | 6 | 39 % ±1 | 39 % | 0.54 | 0.73 | 6 | 0.1 |
-| anchored jump | 2038 | 7 | 38 % ±1 | 41 % | 0.65 | 0.86 | 12 | 0.2 |
-| anchored jump | 1600 | 6 | 40 % ±1 | 42 % | 0.58 | 0.76 | 9 | 0.1 |
-| epoch: new ids over all LEBs | 2038 | 7 | 21 % ±0 | 33 % | 0.00 | 0.00 | 0 | 0.0 |
-| epoch: new ids over all LEBs | 1600 | 6 | 24 % ±1 | 35 % | 0.00 | 0.00 | 0 | 0.0 |
-| redirect q=16, greedy | 2038 | 7 | 57 % ±1 | 54 % | 0.96 | 2.37 | 0 | 1.9 |
-| redirect q=16, greedy | 1600 | 6 | 56 % ±1 | 55 % | 0.92 | 2.43 | 0 | 1.9 |
-| redirect q=16, stream | 2038 | 7 | 59 % ±1 | 56 % | 0.28 | 4.03 | 0 | 4.0 |
-| redirect q=16, stream | 1600 | 6 | 60 % ±2 | 56 % | 0.22 | 3.78 | 0 | 3.9 |
-| redirect q=16, stream, move-on-full d=4 | 2038 | 7 | 80 % ±0 | 83 % | 0.59 | 6.60 | 0 | 6.3 |
-| redirect q=16, stream, move-on-full d=4 | 1600 | 6 | 82 % ±1 | 84 % | 0.54 | 6.31 | 0 | 6.2 |
-| redirect q=16, stream, move-on-full d=4, a commit per move | 2038 | 7 | 80 % ±0 | 83 % | 0.59 | 9.45 | 0 | 9.1 |
-| redirect q=16, stream, move-on-full d=4, a commit per move | 1600 | 6 | 82 % ±1 | 84 % | 0.54 | 9.80 | 0 | 9.7 |
-| redirect q=16, stream, move-on-full d=4, no per-LEB state | 2038 | 7 | 80 % ±1 | 83 % | 0.59 | 6.53 | 0 | 6.3 |
-| redirect q=16, stream, move-on-full d=4, no per-LEB state | 1600 | 6 | 82 % ±0 | 83 % | 0.54 | 6.28 | 0 | 6.2 |
-| redirect q=32, stream, move-on-full d=4 | 2038 | 7 | 83 % ±1 | 85 % | 0.46 | 7.98 | 0 | 7.9 |
-| redirect q=32, stream, move-on-full d=4 | 1600 | 6 | 84 % ±1 | 85 % | 0.39 | 7.10 | 0 | 7.0 |
-| redirect q=16, stream, move-on-full d=4, records | 2038 | 7 | 80 % ±0 | 83 % | 0.59 | 5.50 | 0 | 5.1 |
-| redirect q=16, stream, move-on-full d=4, records | 1600 | 6 | 82 % ±1 | 84 % | 0.54 | 5.09 | 0 | 4.9 |
+| mapping | n_max | grows | final fill | mean fill at full | moved | written | over | erases per LEB | hosted |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| rehash: id mod n | 2038 | 7 | 44 % ±1 | 46 % | 3.30 | 4.78 | 390 | 1.5 | - |
+| rehash: id mod n | 1600 | 6 | 45 % ±1 | 47 % | 3.18 | 4.65 | 319 | 1.5 | - |
+| linear hashing | 2038 | 7 | 48 % ±1 | 44 % | 0.42 | 0.59 | 0 | 0.2 | - |
+| linear hashing | 1600 | 6 | 40 % ±1 | 43 % | 0.45 | 0.54 | 0 | 0.1 | - |
+| jump hash | 2038 | 7 | 38 % ±1 | 38 % | 0.61 | 0.82 | 8 | 0.1 | - |
+| jump hash | 1600 | 6 | 39 % ±1 | 39 % | 0.54 | 0.73 | 6 | 0.1 | - |
+| anchored jump | 2038 | 7 | 38 % ±1 | 41 % | 0.65 | 0.86 | 12 | 0.2 | - |
+| anchored jump | 1600 | 6 | 40 % ±1 | 42 % | 0.58 | 0.76 | 9 | 0.1 | - |
+| epoch: new ids to new LEBs | 2038 | 7 | 54 % ±1 | 54 % | 0.00 | 0.00 | 0 | 0.0 | - |
+| epoch: new ids to new LEBs | 1600 | 6 | 55 % ±1 | 54 % | 0.00 | 0.00 | 0 | 0.0 | - |
+| epoch: new ids over all LEBs | 2038 | 7 | 21 % ±0 | 33 % | 0.00 | 0.00 | 0 | 0.0 | - |
+| epoch: new ids over all LEBs | 1600 | 6 | 24 % ±1 | 35 % | 0.00 | 0.00 | 0 | 0.0 | - |
+| redirect q=16, greedy | 2038 | 7 | 57 % ±1 | 54 % | 0.96 | 2.37 | 0 | 1.9 | 82 % |
+| redirect q=16, greedy | 1600 | 6 | 56 % ±1 | 55 % | 0.92 | 2.43 | 0 | 1.9 | 73 % |
+| redirect q=16, stream | 2038 | 7 | 59 % ±1 | 56 % | 0.28 | 4.03 | 0 | 4.0 | 81 % |
+| redirect q=16, stream | 1600 | 6 | 60 % ±2 | 56 % | 0.22 | 3.78 | 0 | 3.9 | 74 % |
+| redirect q=16, stream, move-on-full d=4 | 2038 | 7 | 80 % ±0 | 83 % | 0.59 | 6.60 | 0 | 6.3 | 86 % |
+| redirect q=16, stream, move-on-full d=4 | 1600 | 6 | 82 % ±1 | 84 % | 0.54 | 6.31 | 0 | 6.2 | 82 % |
+| redirect q=16, stream, move-on-full d=4, a commit per move | 2038 | 7 | 80 % ±0 | 83 % | 0.59 | 9.45 | 0 | 9.1 | 86 % |
+| redirect q=16, stream, move-on-full d=4, a commit per move | 1600 | 6 | 82 % ±1 | 84 % | 0.54 | 9.80 | 0 | 9.7 | 82 % |
+| redirect q=16, stream, move-on-full d=4, no per-LEB state | 2038 | 7 | 80 % ±1 | 83 % | 0.59 | 6.53 | 0 | 6.3 | 86 % |
+| redirect q=16, stream, move-on-full d=4, no per-LEB state | 1600 | 6 | 82 % ±0 | 83 % | 0.54 | 6.28 | 0 | 6.2 | 82 % |
+| redirect q=32, stream, move-on-full d=4 | 2038 | 7 | 83 % ±1 | 85 % | 0.46 | 7.98 | 0 | 7.9 | 87 % |
+| redirect q=32, stream, move-on-full d=4 | 1600 | 6 | 84 % ±1 | 85 % | 0.39 | 7.10 | 0 | 7.0 | 80 % |
+| redirect q=16, stream, move-on-full d=4, records | 2038 | 7 | 80 % ±0 | 83 % | 0.59 | 5.50 | 0 | 5.1 | 86 % |
+| redirect q=16, stream, move-on-full d=4, records | 1600 | 6 | 82 % ±1 | 84 % | 0.54 | 5.09 | 0 | 4.9 | 82 % |
 
 ## Experiment 3: no resize
 
@@ -262,4 +273,25 @@ cost**: bytes written by moves during the churn ÷ bytes inserted.
 | redirect q=16, stream | 1.10 ±0.02 · 66 % · 0.1 % · 0.00 | 1.81 ±0.06 · 68 % · 0.0 % · 0.00 |
 | redirect q=16, stream, move-on-full d=4 | 1.25 ±0.00 · 97 % · 0.0 % · 0.58 | 1.93 ±0.01 · 94 % · 0.0 % · 0.00 |
 | redirect q=16, stream, move-on-full d=4, records | 1.25 ±0.00 · 97 % · 0.0 % · 0.50 | 1.93 ±0.01 · 94 % · 0.0 % · 0.00 |
+
+## Experiment 5: a second rebalance right after a grow
+
+Fill until full and grow by k LEBs (the grow rebalances). Then
+rebalance again at the same size, as the restart after a reboot does,
+once with the exact per-LEB projection and once with no per-LEB state,
+and fill each until full. **empty hosted**: share of hosted
+sub-buckets with no live slot when the second pass starts, which a
+pass without per-LEB state cannot see. **holds** as in experiment 1;
+**difference**: no per-LEB state − exact, paired by seed.
+
+| workload | grow | empty hosted | holds, exact | holds, no per-LEB state | difference |
+|---|--:|--:|--:|--:|--:|
+| 4 KB blocks, mixed payloads | +10 % | 11 % | 1.10 ±0.01 | 1.09 ±0.01 | -0.011 ±0.015 |
+| 4 KB blocks, mixed payloads | +25 % | 8 % | 1.22 ±0.02 | 1.22 ±0.03 | -0.003 ±0.011 |
+| 4 KB blocks, mixed payloads | +50 % | 6 % | 1.48 ±0.03 | 1.47 ±0.03 | -0.006 ±0.017 |
+| 4 KB blocks, mixed payloads | +100 % | 5 % | 1.94 ±0.03 | 1.95 ±0.03 | +0.007 ±0.016 |
+| 64 KB blocks, mixed payloads | +10 % | 0 % | 1.10 ±0.00 | 1.10 ±0.00 | +0.000 ±0.000 |
+| 64 KB blocks, mixed payloads | +25 % | 0 % | 1.24 ±0.00 | 1.24 ±0.00 | +0.000 ±0.000 |
+| 64 KB blocks, mixed payloads | +50 % | 0 % | 1.46 ±0.00 | 1.46 ±0.00 | +0.000 ±0.000 |
+| 64 KB blocks, mixed payloads | +100 % | 0 % | 1.91 ±0.01 | 1.91 ±0.01 | +0.000 ±0.000 |
 

@@ -21,9 +21,9 @@ index_over_every_LEB                       expect fail  284/1000 fail; shortest:
 index_over_every_LEB+clock                 expect fail  2/1000 fail; shortest: seed 231, after ('update', 16, 150): get(10) = 141, acknowledged 149
 index_keyed_by_home                        expect fail  316/1000 fail; shortest: seed 731, after ('CUT', 'mount with doubt scan'): get(4) = 102, acknowledged 104
 homes_as_hosts+index_not_strict            expect fail  39/1000 fail; shortest: seed 594, after ('CUT', 'mount with doubt scan'): get(1) = 104, acknowledged 109
-move_home_by_appends                       expect fail  337/1000 fail; shortest: seed 959, after ('update_walk', 23, 109): iterate {6: 102, 3: 105, 9: 106, 19: 103, 7: 107, 22: 108, 20: 101, 23: 104} != acknowledged {20: 101, 6: 102, 19: 103, 23: 109, 3: 105, 9: 106, 7: 107, 22: 108}
-homes_as_hosts+home_keeps_own_only         expect fail  1000/1000 fail; shortest: seed 6, after ('update', 16, 101): iterate {} != acknowledged {16: 101}
-homes_as_hosts+home_keeps_foreign          expect fail  1000/1000 fail; shortest: seed 834, iterate: id 19 twice
+move_home_by_appends                       expect fail  337/1000 fail; shortest: seed 959, after ('update_walk', 23, 109): iterate {9: 106, 3: 105, 6: 102, 22: 108, 7: 107, 19: 103, 20: 101, 23: 104} != acknowledged {20: 101, 6: 102, 19: 103, 23: 109, 3: 105, 9: 106, 7: 107, 22: 108}
+homes_as_hosts+home_keeps_own_only         expect fail  1000/1000 fail; shortest: seed 322, after ('move', (0, 0), 4): get(19) = None, acknowledged 101
+homes_as_hosts+home_keeps_foreign          expect fail  192/1000 fail; shortest: seed 236, after ('move', (2, 1), 0): get(23) = 102, acknowledged None
 batch+keep_pending                         expect none  no violation
 batch+keep_pending+homes_as_hosts+delta+index_strict+fastpath expect none  no violation
 batch_without_keep_pending                 expect fail  998/1000 fail; shortest: seed 292, after ('batch', [((2, 1), 4), ((2, 0), 4)]): get(5) = None, acknowledged 101
@@ -44,9 +44,9 @@ index_over_every_LEB                       expect fail  342/1000 fail; shortest:
 index_over_every_LEB+clock                 expect fail  40/1000 fail; shortest: seed 375, after ('update', 19, 118): get(22) = 103, acknowledged 116
 index_keyed_by_home                        expect fail  361/1000 fail; shortest: seed 372, after ('CUT', 'mount with doubt scan'): get(10) = 104, acknowledged 107
 homes_as_hosts+index_not_strict            expect fail  37/1000 fail; shortest: seed 478, after ('CUT', 'mount with doubt scan'): get(7) = 106, acknowledged 110
-move_home_by_appends                       expect fail  222/1000 fail; shortest: seed 152, after ('update', 6, 108): iterate {20: 107, 7: 103, 3: 102, 21: 105, 6: 101, 12: 106} != acknowledged {6: 108, 3: 102, 7: 103, 21: 105, 12: 106, 20: 107}
-homes_as_hosts+home_keeps_own_only         expect fail  1000/1000 fail; shortest: seed 6, after ('update', 16, 101): iterate {} != acknowledged {16: 101}
-homes_as_hosts+home_keeps_foreign          expect fail  1000/1000 fail; shortest: seed 114, iterate: id 21 twice
+move_home_by_appends                       expect fail  222/1000 fail; shortest: seed 152, after ('update', 6, 108): iterate {20: 107, 7: 103, 21: 105, 3: 102, 12: 106, 6: 101} != acknowledged {6: 108, 3: 102, 7: 103, 21: 105, 12: 106, 20: 107}
+homes_as_hosts+home_keeps_own_only         expect fail  1000/1000 fail; shortest: seed 322, after ('move', (0, 0), 4): get(19) = None, acknowledged 101
+homes_as_hosts+home_keeps_foreign          expect fail  695/1000 fail; shortest: seed 236, after ('move', (2, 1), 0): get(23) = 102, acknowledged None
 batch+keep_pending                         expect none  no violation
 batch+keep_pending+homes_as_hosts+delta+index_strict+fastpath expect none  no violation
 batch_without_keep_pending                 expect fail  1000/1000 fail; shortest: seed 292, after ('batch', [((2, 1), 4), ((2, 0), 4)]): get(5) = None, acknowledged 101

@@ -19,7 +19,8 @@ Model: blob_db's bucket log reduced to what decides capacity and write cost.
   forces one when live + garbage + slot no longer fits, and it rewrites the
   LEB's live bytes (one erase).
 - Writes are fresh-id inserts of independent sizes: no rebinds and no growth
-  of existing blobs. Experiment 4 adds deletes.
+  of existing blobs. Experiment 4 adds deletes. Experiment 5 rebalances a
+  second time right after a grow, as the restart after a reboot does.
 - Payloads above the configured maximum (segments) are not modelled.
 
 "Full": the first time 10 of the last 1 000 writes have failed. Experiment 0
@@ -37,7 +38,7 @@ moved data, the commit rewrite of each home whose redirect table changed, and
 the compactions that garbage left by a migration forces later. Ordinary
 appends are not counted.
 
-    python3 doc/proposals/resize/sim_resize.py            # 20 seeds, several min on 4 cores
+    python3 doc/proposals/resize/sim_resize.py            # 20 seeds, about 3 min on 4 cores
     python3 doc/proposals/resize/sim_resize.py --quick    # 2 seeds
 
 Pure Python, standard library only.
@@ -799,14 +800,17 @@ def grow_full(wl, mk, k, seed):
     st.fill()
     d0 = sum(st.load)
     h0 = hosted_share(st)
-    m0, w0 = st.moved, st.mig_written + st.cmp_written
+    m0, w0, e0 = st.moved, st.mig_written + st.cmp_written, st.erases
     over = st.grow(n0 + k)
     moved_grow = st.moved - m0
+    written_grow = st.mig_written + st.cmp_written - w0
+    rewrites_grow = st.erases - e0
     st.fill()
     d1 = sum(st.load)
     return dict(fill0=d0 / (n0 * cap), holds=d1 / d0,
                 fill1=d1 / ((n0 + k) * cap), moved=(st.moved - m0) / d0,
-                moved_grow=moved_grow / d0,
+                moved_grow=moved_grow / d0, written_grow=written_grow / d0,
+                rewrites_grow=rewrites_grow, data0=d0,
                 written=(st.mig_written + st.cmp_written - w0) / d0, over=over,
                 hosted0=h0, hosted1=hosted_share(st))
 
@@ -909,7 +913,33 @@ def on_demand(mk, n_start, n_max, seed, wl="4kmix", step=0.25):
     return dict(fill=fills[-1], mean_fill=sum(fills) / len(fills),
                 moved=st.moved / data,
                 written=(st.mig_written + st.cmp_written) / data,
-                grows=grows, over=over, erases=st.erases / n)
+                grows=grows, over=over, erases=st.erases / n,
+                hosted=hosted_share(st))
+
+
+def rebalance_again(wl, mk, k, seed):
+    """Experiment 5. Fill until full and grow by k LEBs (the grow runs the
+    rebalance). Then rebalance once more at the same size, as the restart
+    after a reboot does (the device keeps no progress across one), with the
+    exact per-LEB projection and with no per-LEB state; fill each until
+    full. Also the share of hosted sub-buckets that hold no live slot when
+    the second pass starts: the ones a pass without per-LEB state cannot
+    see."""
+    st, n0, cap = new_store(wl, mk, seed)
+    st.fill()
+    d0 = sum(st.load)
+    st.grow(n0 + k)
+    away = list(st.sch.loc)
+    empty = sum(1 for sb in away if st.sub_load.get(sb, 0) <= 0)
+    out = dict(empty=empty / len(away) if away else 0.0)
+    for blind in (False, True):
+        t = copy.deepcopy(st)
+        t.sch.blind = blind
+        t.grow(n0 + k)
+        t.fill()
+        out["blind" if blind else "exact"] = sum(t.load) / d0
+    out["diff"] = out["blind"] - out["exact"]
+    return out
 
 
 def no_resize(wl, mk, seed, rebalance):
@@ -978,8 +1008,8 @@ E1_MAPS = ["rehash", "linear", "jump", "anchored", "epoch-new", "epoch-all",
            "r16-stream-onfull-blind", "r32-stream-onfull",
            "r16-stream-onfull-rec"]
 E1_GROWS = [0.10, 0.25, 0.50, 1.00]
-E2_MAPS = ["rehash", "linear", "jump", "anchored", "epoch-all", "r16-greedy",
-           "r16-stream", "r16-stream-onfull", "r16-stream-onfull-each",
+E2_MAPS = ["rehash", "linear", "jump", "anchored", "epoch-new", "epoch-all",
+           "r16-greedy", "r16-stream", "r16-stream-onfull", "r16-stream-onfull-each",
            "r16-stream-onfull-blind", "r32-stream-onfull",
            "r16-stream-onfull-rec"]
 E3_MAPS = [("rehash", False), ("r16-stream", True), ("r32-stream", True),
@@ -1016,6 +1046,10 @@ def tasks(seeds):
                 out.append(("on_demand", (mk, 509, n_max, s)))
     for wl in ("4kmix", "64kmix"):
         n0 = WORKLOADS[wl][1]
+        for g in E1_GROWS:
+            for s in seeds:
+                out.append(("rebalance_again",
+                            (wl, "r16-stream-onfull", round(n0 * g), s)))
         for mk in E4_MAPS:
             for g in E4_GROWS:
                 for s in seeds:
@@ -1099,8 +1133,10 @@ def report(res, seeds):
 
     w("## Experiment 1: grow a full store once\n")
     w("Fill with fresh ids until full, grow by k LEBs, fill until full again.")
-    w("**holds**: data held when full again ÷ data held when full before (the")
-    w("ideal is the growth factor). **fill after**: data ÷ capacity of the")
+    w("**holds**: data held when full again ÷ data held when full before. The")
+    w("growth factor keeps the fill as it was; a mapping that starts below its")
+    w("best fill can exceed it, because the grow also rebalances or because")
+    w("new ids go to empty LEBs. **fill after**: data ÷ capacity of the")
     w("grown store when full again. **moved**: bytes whose LEB changed, from")
     w("the grow to the end of the refill (so including the moves move-on-full")
     w("makes during the refill). **written**: moved copies + commit rewrites")
@@ -1159,6 +1195,17 @@ def report(res, seeds):
                                             " / ".join(pct(x) for x in mg)))
         w("Hosted ids (a get reads a second header) and moves at grow time, "
           "+10 / +25 / +50 / +100 %: " + "; ".join(cells) + ".\n")
+        mk = "r16-stream-onfull"
+        d0 = res.get("grow_full", (wl, mk, ks[0]), "data0", S)[0]
+        wg = [res.get("grow_full", (wl, mk, k), "written_grow", S)[0]
+              for k in ks]
+        rg = [res.get("grow_full", (wl, mk, k), "rewrites_grow", S)[0]
+              for k in ks]
+        w("The grow itself (its rebalance, before the refill), %s, "
+          "+10 / +25 / +50 / +100 %%: written %s of the %.2f MB held; "
+          "%s LEB rewrites (commits and room-making).\n"
+          % (name_of(mk), " / ".join(pct(x) for x in wg), d0 / 1e6,
+             " / ".join("%.0f" % x for x in rg)))
     w("For a rehash, \"over\" counts LEBs an ascending in-place pass overfills")
     w("on the way; for the others, LEBs whose final state does not fit.\n")
 
@@ -1172,9 +1219,10 @@ def report(res, seeds):
     w("(as in experiment 1); for the others, LEBs a grow left over capacity")
     w("that were not over before it. **erases per LEB**: LEB rewrites")
     w("(home commits, room-making and forced compactions; copies are")
-    w("appends) ÷ final LEBs.\n")
-    w("| mapping | n_max | grows | final fill | mean fill at full | moved | written | over | erases per LEB |")
-    w("|---|--:|--:|--:|--:|--:|--:|--:|--:|")
+    w("appends) ÷ final LEBs. **hosted**: share of live ids at the end whose")
+    w("LEB is not their home (redirect only).\n")
+    w("| mapping | n_max | grows | final fill | mean fill at full | moved | written | over | erases per LEB | hosted |")
+    w("|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|")
     for mk in E2_MAPS:
         for n_max in (2038, 1600):
             a = (mk, 509, n_max)
@@ -1185,9 +1233,11 @@ def report(res, seeds):
             wr = res.get("on_demand", a, "written", S)[0]
             ov = res.get("on_demand", a, "over", S)[0]
             er = res.get("on_demand", a, "erases", S)[0]
-            w("| %s | %d | %.0f | %s ±%.0f | %s | %.2f | %.2f | %.0f | %.1f |" % (
-                name_of(mk), n_max, g, pct(f), 100 * fh, pct(mf), mv, wr, ov,
-                er))
+            ho = res.get("on_demand", a, "hosted", S)[0]
+            w("| %s | %d | %.0f | %s ±%.0f | %s | %.2f | %.2f | %.0f | %.1f | %s |"
+              % (name_of(mk), n_max, g, pct(f), 100 * fh, pct(mf), mv, wr,
+                 ov, er, pct(ho) if mk.startswith("r") and mk != "rehash"
+                 else "-"))
 
     w("\n## Experiment 3: no resize\n")
     w("Fill until full. 'stream' then rebalances once at the same size and")
@@ -1229,6 +1279,29 @@ def report(res, seeds):
                              % (m, h, pct(f1), 100 * rf, pc))
             w("| %s | %s |" % (name_of(mk), " | ".join(cells)))
         w("")
+
+    w("## Experiment 5: a second rebalance right after a grow\n")
+    w("Fill until full and grow by k LEBs (the grow rebalances). Then")
+    w("rebalance again at the same size, as the restart after a reboot does,")
+    w("once with the exact per-LEB projection and once with no per-LEB state,")
+    w("and fill each until full. **empty hosted**: share of hosted")
+    w("sub-buckets with no live slot when the second pass starts, which a")
+    w("pass without per-LEB state cannot see. **holds** as in experiment 1;")
+    w("**difference**: no per-LEB state − exact, paired by seed.\n")
+    w("| workload | grow | empty hosted | holds, exact | holds, no per-LEB "
+      "state | difference |")
+    w("|---|--:|--:|--:|--:|--:|")
+    for wl in ("4kmix", "64kmix"):
+        label, n0, _, _ = WORKLOADS[wl]
+        for g in E1_GROWS:
+            a = (wl, "r16-stream-onfull", round(n0 * g))
+            em = res.get("rebalance_again", a, "empty", S)[0]
+            ex, exh = res.get("rebalance_again", a, "exact", S)
+            bl, blh = res.get("rebalance_again", a, "blind", S)
+            df, dfh = res.get("rebalance_again", a, "diff", S)
+            w("| %s | +%d %% | %s | %.2f ±%.2f | %.2f ±%.2f | %+.3f ±%.3f |"
+              % (label, round(100 * g), pct(em), ex, exh, bl, blh, df, dfh))
+    w("")
 
 
 def main():

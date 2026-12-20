@@ -20,8 +20,10 @@ The store has n0 = 3 homes with q = 2 sub-buckets each, 3 hosts, 24 ids and
 LEBs of `cap` slots. Operations: update (index-taught or walk-cursor append),
 delete, get, forgetting a LEB in the slot index, moving a random sub-bucket
 to a random host or back home, and (in the batch variants) a batch of 2-3
-moves out of their homes made under one lock with the home commits
-deferred to the end of the batch.
+moves to hosts (a move home is never batched) made under one lock with the
+home commits deferred to the end of the batch. iterate() is judged by the
+ownership rule alone, so a variant's compaction rule shows up as data lost
+or brought back, not as an iterate artefact.
 
 Each variant switches one rule of the proposal off or changes one
 interaction, to show which failure each rule prevents.
@@ -329,7 +331,7 @@ class Store:
         self.p_append(L, (i, 'T', None))
         self.truth.pop(i, None)
 
-    # ---- the move (proposal §7.3) ---------------------------------------------
+    # ---- the move (proposal §7.4) ---------------------------------------------
     def sub_ids(self, h, u):
         return [i for i in self.ids if self.hu(i) == (h, u)]
 
@@ -380,7 +382,7 @@ class Store:
         self.p_replace(h, newt, img)
 
     def batch(self, moves):
-        """Moves out of their homes under one lock, home commits deferred to
+        """Moves to hosts (never home) under one lock, home commits deferred to
         the end: steps 1 and 2 of every move, then one rewrite per home.
         batch='keep': every compaction keeps the uncommitted copies (the
         pending (h, u) -> B set held in RAM); 'drop': it does not."""
@@ -423,14 +425,27 @@ class Store:
 
     # ---- checks ---------------------------------------------------------------
     def iterate(self):
+        """Every live id once: the newest slot of each id in each LEB,
+        counted only where the ownership rule puts it. It is judged by
+        ownership alone, never by a variant's compaction rule, so the
+        home_rule variants are caught by what their compactions lose or
+        bring back, not by iterate."""
         out = {}
         for L in range(self.n_store):
             if not self.leb[L]['valid']:
                 continue
-            for (i, _, v) in self.live_image(L):
+            sl = self.leb[L]['slots']
+            seen = set()
+            for k in range(len(sl) - 1, -1, -1):
+                i = sl[k][0]
+                if i in seen:
+                    continue
+                seen.add(i)
+                if not self.owned(L, i) or sl[k][1] == 'T':
+                    continue
                 if i in out:
                     raise Bad('iterate: id %d twice' % i)
-                out[i] = v
+                out[i] = self.value_at(L, k, i)
         return out
 
     def check(self, what):
