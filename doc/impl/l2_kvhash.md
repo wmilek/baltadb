@@ -115,7 +115,7 @@ population can see what it got.
 
 Single-threaded, per the blob_db v1 contract. kvhash works in the two
 payload-sized buffers that all L2 containers share
-(`lib/containers/scratch/container_scratch.h`, `l2_containers.md` §5) — one
+(`lib/containers/common/container_scratch.h`, `l2_containers.md` §5) — one
 holds the directory, the other the bucket being read or rewritten — so the
 caller must serialize. Two levels need no third buffer:
 the top directory is consumed to find the sub-directory's id and the same

@@ -1,7 +1,7 @@
 # Copyright (c) 2026
 # SPDX-License-Identifier: Apache-2.0
 
-add_subdirectory_ifdef(CONFIG_BLOB_CONTAINERS_SCRATCH scratch)
+add_subdirectory_ifdef(CONFIG_BLOB_CONTAINERS_COMMON  common)
 add_subdirectory_ifdef(CONFIG_BLOB_CONTAINERS_INTENT intent)
 add_subdirectory_ifdef(CONFIG_BLOB_CONTAINER_LOGRING logring)
 add_subdirectory_ifdef(CONFIG_BLOB_CONTAINER_SEQ     seq)

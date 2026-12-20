@@ -190,39 +190,53 @@ each container gets its own implementation document under `doc/impl/`.
 ### 4.1 `seq` — sparse indexed array
 
 A fixed-capacity array of slots addressed by index. Each slot is empty or
-holds one element, stored as its own blob. The capacity is the caller's
+holds one element. A small element (up to 7 bytes by default,
+`BLOB_CONTAINER_SEQ_INLINE_MAX`) is stored in its slot; a larger one in a
+blob of its own, which the slot names. The capacity is the caller's
 `seq_config.max_elems`, fixed at create; `stat` reports what was built.
 
-**Limits.** 928 slots at the 256 B default payload and 62 748 at 2016 B (the
+**Limits.** 930 slots at the 256 B default payload and 62 750 at 2016 B (the
 `BLOB_DB_LARGE_PAYLOADS` default); a larger `max_elems` fails the create with
 `-EINVAL`. An element can be as large as one blob_db object
 (`seq_info.elem_bytes_limit`): one payload, or `BLOB_DB_MAX_OBJECT_LEN` with
 large payloads on.
 
-**Cost** (worst case, flash operations):
+**Space.** A slot costs 8 bytes in its array, occupied or not, up to the last
+occupied slot. A small element costs nothing more: 930 elements of up to 7
+bytes fit in 31 blobs. A large one adds a blob — its bytes plus blob_db's
+per-blob overhead.
+
+**Cost** (worst case, flash operations, at two levels; one level saves a
+read, and the array write is the root write):
 
 | op | reads | writes |
 |---|---|---|
-| `get` | 3 | 0 |
+| `get` | 2, +1 for a large element | 0 |
 | `len`, `stat` | 1 | 0 |
-| `set` replacing an element | 3 | **1** |
-| `set` filling an empty slot below `len` | 2 | 2 |
-| `set` at or past `len`, `append` | 2, +1 per id array between `len` and the index | 3; 4 when the slot's id array is new |
-| `del` | 2 | 2 |
-| `truncate` (shrinking) | 1 per id array in range | 2, plus 1 per element released and per id array touched |
-| `truncate` (growing) | 1 per id array in range | 1 |
-| `next` | 1 per id array scanned, 1 per occupied slot checked, +1 for the element if asked | 0 |
+| `set` replacing a large element | 3 | **1** — the element |
+| `set` writing a small element below `len` | 2 | **1** — its array |
+| `set` writing a large element into an empty slot below `len` | 2 | 2 |
+| `set` writing a large element over a small one | 2 | 3 |
+| `set` at or past `len`, `append` | 2, +1 per array between `len` and the index | as above, +1 for `len`, +1 when the slot's array is new |
+| `del` | 2 | 1 (small), 2 (large) |
+| `truncate` (shrinking) | 1 per array in range | 2, plus 1 per large element released and per array touched |
+| `truncate` (growing) | 1 per array in range | 1 |
+| `next` | 1 per array scanned, +1 per large element | 0 |
 
-Replacing an element — the common operation on a slot table — rewrites that
-element alone.
+Replacing an element — the common operation on a slot table — writes one
+blob: the element if it is large, its array if it is small. A slot that has
+held a large element keeps its blob, whatever is written there later, until
+`del` or `truncate` releases it.
 
 **Guarantees**, beyond the §5 invariants: every mutation is atomic across
 power loss — each slot holds its old or new element, `len` its old or new
 value — and leaves no unreachable blob behind. A `truncate` cut short by a
-power loss is finished by the next mutation. `destroy` follows §2.4.
+power loss has already taken effect (the slots past `len` read empty); a
+repeat `truncate`, a `set` that raises `len` over those slots, or `destroy`
+releases what it left. `destroy` follows §2.4.
 
-**What it is for** — values addressed by a dense integer, each large enough or
-changed often enough to deserve its own blob:
+**What it is for** — values addressed by a dense integer, each replaced on its
+own:
 
 - **numbered slot tables**: users, keys and certificates, biometric templates,
   presets, schedule and holiday entries — fixed capacity, holes, a slot
@@ -378,7 +392,7 @@ Every implementation must uphold (checklist for reviews and tests):
 5. **Bounded stack** — ≤ 4 KB transient, plus O(depth) ids for `kvtree`;
    stack buffers preferred over heap (P2).
 6. **Shared working memory** — a payload-sized buffer comes from the layer's
-   shared scratch (two buffers, `lib/containers/scratch/container_scratch.h`),
+   shared scratch (two buffers, `lib/containers/common/container_scratch.h`),
    never from a container's own static or stack array, so the layer's RAM is
    2 × `BLOB_DB_MAX_PAYLOAD_LEN` however many containers are linked in. The
    scratch holds nothing between calls, and a container never calls another
@@ -461,7 +475,9 @@ behaviorally interchangeable (`seq` is the only `seq_ops` provider, so items
     by `truncate`; `append` at capacity → `-EFBIG`; index at or past capacity
     → `-EINVAL`; `next` returns occupied slots once each in ascending order,
     with and without element buffers, across `set`/`del` between calls; depth
-    1 and depth 2 at their capacity boundaries; crash injection at every write
-    of every mutation, verifying old-or-new state, that an interrupted
-    `truncate` is finished by the next mutation, and that `destroy` leaves no
-    blob behind.
+    1 and depth 2 at their capacity boundaries; small elements stored in
+    their slot and large ones in a blob, in every transition between the two;
+    crash injection at every write of every mutation and again at every write
+    of the mutation after it, verifying old-or-new state, that a repeat
+    `truncate` finishes an interrupted one, and that `destroy` leaves no blob
+    behind.

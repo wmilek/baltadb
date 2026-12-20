@@ -15,7 +15,8 @@
  *   - monotonic progress: once a cut point shows the new state, every later
  *     one does too, and the uncut run ends in it;
  *   - a retry from the old state reaching the new one, and a further
- *     mutation succeeding (it finishes whatever the cut left pending);
+ *     mutation succeeding -- itself cut at every point, since it is what
+ *     settles a pending inline-to-spilled replace;
  *   - after destroy, exactly the blobs there were before the sequence was
  *     created: seq never leaves a blob that nothing names.
  */
@@ -29,7 +30,7 @@
 #include <app/lib/containers/seq.h>
 
 #define PAYLOAD    CONFIG_BLOB_DB_MAX_PAYLOAD_LEN
-#define LS         (PAYLOAD / 8)        /* slots per leaf at depth 2 */
+#define LS         MIN((PAYLOAD - 8) / 8, 255) /* slots per leaf at depth 2 */
 #define D1         6                    /* a one-level sequence */
 #define D2         (2 * LS + 3)         /* two levels, three leaves */
 #define MAX_CAP    D2
@@ -65,7 +66,9 @@ static void crash_after(void *fixture)
 ZTEST_SUITE(seq_crash, NULL, NULL, crash_before, crash_after, NULL);
 
 /* Values differ in length as well as content, so a slot naming the wrong
- * element shows either way. */
+ * element shows either way. Lengths 3..9: at the default inline limit of 7, a
+ * tag whose value is 8 or 9 bytes (tag % 7 is 5 or 6) is spilled, any other
+ * is inline; scenario names assume that limit. */
 static size_t vlen(uint8_t tag)
 {
 	return 3u + tag % 7u;
@@ -209,6 +212,14 @@ static void spread(uint64_t root, struct model *m)
 	}
 }
 
+/* Slot 1 spilled, its neighbours inline. */
+static void mixed(uint64_t root, struct model *m)
+{
+	zassert_ok(s_append(root, m, 1));
+	zassert_ok(s_append(root, m, 5));
+	zassert_ok(s_append(root, m, 3));
+}
+
 static void holes(uint64_t root, struct model *m)
 {
 	zassert_ok(s_set(root, m, 0, 1));
@@ -227,14 +238,25 @@ static void shrunk(uint64_t root, struct model *m)
 	zassert_ok(s_truncate(root, m, 1));
 }
 
-static int op_replace(uint64_t root, struct model *m)
+/* Tags: 40, 41, 47, 48 spill (8 or 9 bytes); 42, 43, 44 are inline. */
+static int op_to_spilled(uint64_t root, struct model *m)
 {
 	return s_set(root, m, 1, 40);
 }
 
-static int op_fill_hole(uint64_t root, struct model *m)
+static int op_to_inline(uint64_t root, struct model *m)
+{
+	return s_set(root, m, 1, 44);
+}
+
+static int op_spill_hole(uint64_t root, struct model *m)
 {
 	return s_set(root, m, 1, 41);
+}
+
+static int op_inline_hole(uint64_t root, struct model *m)
+{
+	return s_set(root, m, 1, 43);
 }
 
 static int op_append(uint64_t root, struct model *m)
@@ -242,9 +264,19 @@ static int op_append(uint64_t root, struct model *m)
 	return s_append(root, m, 42);
 }
 
+static int op_append_spilled(uint64_t root, struct model *m)
+{
+	return s_append(root, m, 47);
+}
+
 static int op_set_far(uint64_t root, struct model *m)
 {
 	return s_set(root, m, CAP(m) - 1, 43);
+}
+
+static int op_set_far_spilled(uint64_t root, struct model *m)
+{
+	return s_set(root, m, CAP(m) - 1, 48);
 }
 
 static int op_del(uint64_t root, struct model *m)
@@ -267,24 +299,27 @@ static int op_grow(uint64_t root, struct model *m)
 	return s_truncate(root, m, CAP(m));
 }
 
+#define BOTH(name, setup, op) \
+	{ "d1 " name, D1, setup, op }, { "d2 " name, D2, setup, op }
+
 static const struct scenario scenarios[] = {
-	{ "d1 replace below len",        D1, fill3,  op_replace },
-	{ "d1 fill a hole below len",    D1, holes,  op_fill_hole },
-	{ "d1 append",                   D1, fill3,  op_append },
-	{ "d1 set past len over a gap",  D1, holes,  op_set_far },
-	{ "d1 del",                      D1, fill3,  op_del },
-	{ "d1 truncate shrink",          D1, spread, op_shrink },
-	{ "d1 truncate to 0",            D1, spread, op_clear },
-	{ "d1 truncate grow",            D1, shrunk, op_grow },
-	{ "d2 replace below len",        D2, fill3,  op_replace },
-	{ "d2 fill a hole below len",    D2, holes,  op_fill_hole },
-	{ "d2 append",                   D2, fill3,  op_append },
-	{ "d2 append opening a leaf",    D2, up_to_leaf_end, op_append },
-	{ "d2 set into an absent leaf",  D2, holes,  op_set_far },
-	{ "d2 del",                      D2, fill3,  op_del },
-	{ "d2 truncate shrink",          D2, spread, op_shrink },
-	{ "d2 truncate to 0",            D2, spread, op_clear },
-	{ "d2 truncate grow",            D2, shrunk, op_grow },
+	BOTH("inline -> inline",              fill3,  op_to_inline),
+	BOTH("inline -> spilled (pend)",      fill3,  op_to_spilled),
+	BOTH("spilled -> inline (sticky)",    mixed,  op_to_inline),
+	BOTH("spilled -> spilled",            mixed,  op_to_spilled),
+	BOTH("inline into a hole",            holes,  op_inline_hole),
+	BOTH("spilled into a hole",           holes,  op_spill_hole),
+	BOTH("append inline",                 fill3,  op_append),
+	BOTH("append spilled",                fill3,  op_append_spilled),
+	BOTH("set past len, inline",          holes,  op_set_far),
+	BOTH("set past len, spilled",         holes,  op_set_far_spilled),
+	BOTH("del inline",                    fill3,  op_del),
+	BOTH("del spilled",                   mixed,  op_del),
+	BOTH("truncate shrink",               spread, op_shrink),
+	BOTH("truncate to 0",                 spread, op_clear),
+	BOTH("truncate grow",                 shrunk, op_grow),
+	{ "d2 append opening a leaf",         D2, up_to_leaf_end, op_append },
+	{ "d2 append spilled opening a leaf", D2, up_to_leaf_end, op_append_spilled },
 };
 
 static uint64_t build(const struct scenario *sc, struct model *m)
@@ -299,6 +334,81 @@ static uint64_t build(const struct scenario *sc, struct model *m)
 	return root;
 }
 
+/* Build @sc's sequence, run its operation with power cut after @n writes,
+ * and remount. *fired says whether the cut happened, *rc what the op said. */
+static uint64_t cut_op(const struct scenario *sc, int n, struct model *old,
+		       struct model *want, bool *fired, int *rc)
+{
+	uint64_t root = build(sc, old);
+
+	*want = *old;
+	seq_test_cut_fired = false;
+	seq_test_cut_after = n;
+	*rc = sc->op(root, want);
+	seq_test_cut_after = -1;
+	*fired = seq_test_cut_fired;
+	seq_test_cut_fired = false;
+	remount();
+	return root;
+}
+
+/*
+ * Whatever a cut at @n left pending, the next mutation must cope with. It is
+ * also what settles a pending inline-to-spilled replace, so it is itself cut
+ * at every point. The follow-up writes slot 0 with @ftag: inline (99), or
+ * spilled (40), which over an inline slot 0 takes the pend path again.
+ */
+static void sweep_follow_up(const struct scenario *sc, int n, uint8_t ftag)
+{
+	static struct model old, want, at, after, seen;
+	int n2;
+
+	for (n2 = 0; n2 < MAX_CUTS; n2++) {
+		size_t base = blob_db_count();
+		bool fired, f2;
+		int rc;
+		uint64_t root = cut_op(sc, n, &old, &want, &fired, &rc);
+
+		zassert_ok(observe(root, &at), "%s cut %d: unreadable", sc->name, n);
+		after = at;
+		seq_test_cut_fired = false;
+		seq_test_cut_after = n2;
+		rc = s_set(root, &after, 0, ftag);
+		seq_test_cut_after = -1;
+		f2 = seq_test_cut_fired;
+		seq_test_cut_fired = false;
+		remount();
+
+		zassert_ok(observe(root, &seen), "%s cuts %d/%d: unreadable",
+			   sc->name, n, n2);
+		zassert_true(same(&seen, &at) || same(&seen, &after),
+			     "%s cuts %d/%d, follow-up %u: torn", sc->name, n, n2, ftag);
+		if (!f2) {
+			zassert_ok(rc, "%s cut %d: follow-up %u", sc->name, n, ftag);
+			zassert_true(same(&seen, &after));
+		} else if (!same(&seen, &after)) {
+			static struct model again;
+
+			again = at;
+			zassert_ok(s_set(root, &again, 0, ftag),
+				   "%s cuts %d/%d: follow-up retry", sc->name, n, n2);
+			zassert_ok(observe(root, &seen));
+			zassert_true(same(&seen, &after), "%s cuts %d/%d: retry state",
+				     sc->name, n, n2);
+		}
+
+		zassert_ok(ops->destroy(root), "%s cuts %d/%d: destroy", sc->name, n, n2);
+		zassert_equal(blob_db_count(), base,
+			      "%s cuts %d/%d: %d blob(s) left behind", sc->name, n, n2,
+			      (int)(blob_db_count() - base));
+		if (!f2) {
+			break;
+		}
+	}
+	zassert_true(n2 < MAX_CUTS, "%s cut %d: follow-up never completed",
+		     sc->name, n);
+}
+
 static void run(const struct scenario *sc)
 {
 	static struct model old, want, seen, tmp;
@@ -307,22 +417,13 @@ static void run(const struct scenario *sc)
 
 	for (n = 0; n < MAX_CUTS; n++) {
 		size_t base = blob_db_count();
-		uint64_t root = build(sc, &old);
+		bool fired;
 		int rc;
+		uint64_t root = cut_op(sc, n, &old, &want, &fired, &rc);
 
-		want = old;
-		seq_test_cut_fired = false;
-		seq_test_cut_after = n;
-		rc = sc->op(root, &want);
-		seq_test_cut_after = -1;
-		bool fired = seq_test_cut_fired;
-
-		seq_test_cut_fired = false;
 		if (!fired) {
 			zassert_ok(rc, "%s: uncut run failed: %d", sc->name, rc);
 		}
-
-		remount();
 		zassert_ok(observe(root, &seen), "%s cut %d: unreadable", sc->name, n);
 		bool is_old = same(&seen, &old);
 		bool is_new = same(&seen, &want);
@@ -347,23 +448,19 @@ static void run(const struct scenario *sc)
 				     sc->name, n);
 		}
 
-		/* Whatever the cut left pending, the next mutation finishes. */
-		tmp = want;
-		zassert_ok(s_set(root, &tmp, 0, 99), "%s cut %d: follow-up", sc->name, n);
-		zassert_ok(observe(root, &seen));
-		zassert_true(same(&seen, &tmp), "%s cut %d: follow-up state",
-			     sc->name, n);
-
 		zassert_ok(ops->destroy(root), "%s cut %d: destroy", sc->name, n);
 		zassert_equal(blob_db_count(), base,
 			      "%s cut %d: %d blob(s) left behind", sc->name, n,
 			      (int)(blob_db_count() - base));
+
+		sweep_follow_up(sc, n, 99);
+		sweep_follow_up(sc, n, 40);
 		if (!fired) {
 			break;
 		}
 	}
 	zassert_true(n < MAX_CUTS, "%s: never completed", sc->name);
-	TC_PRINT("%-30s %d write(s)\n", sc->name, n);
+	TC_PRINT("%-36s %d write(s)\n", sc->name, n);
 }
 
 ZTEST(seq_crash, test_every_mutation)
@@ -374,48 +471,44 @@ ZTEST(seq_crash, test_every_mutation)
 }
 
 /*
- * A shrink cut after its commit leaves releases pending; the mutation that
- * finishes them can itself be cut, at every point. Neither cut may lose,
- * expose or leak anything.
+ * A shrink cut after its commit leaves elements past len unreleased. A repeat
+ * truncate finishes the release; it can itself be cut, at every point, and
+ * neither cut may lose, expose or leak anything. Once a repeat completes,
+ * only what the remaining slots need is left: the root, at depth 2 leaf 0,
+ * and slot 0's element if it is too large to be inline.
  */
-ZTEST(seq_crash, test_cut_while_finishing_a_shrink)
+ZTEST(seq_crash, test_repeat_truncate_finishes_a_shrink)
 {
 	static const uint32_t caps[] = { D1, D2 };
 	static struct model old, want, seen, tmp;
 
 	for (size_t c = 0; c < ARRAY_SIZE(caps); c++) {
 		struct scenario sc = { "shrink", caps[c], spread, op_shrink };
+		size_t live = 1 + (caps[c] == D2 ? 1 : 0) +
+			      (vlen(10) > CONFIG_BLOB_CONTAINER_SEQ_INLINE_MAX ? 1 : 0);
 
 		for (int n1 = 1; n1 < MAX_CUTS; n1++) {
 			size_t base = blob_db_count();
-			uint64_t root = build(&sc, &old);
 			bool fired;
+			int rc;
+			uint64_t root = cut_op(&sc, n1, &old, &want, &fired, &rc);
 
-			want = old;
-			seq_test_cut_after = n1;
-			(void)op_shrink(root, &want);
-			seq_test_cut_after = -1;
-			fired = seq_test_cut_fired;
-			seq_test_cut_fired = false;
-			remount();
 			zassert_ok(observe(root, &seen));
-
 			if (same(&seen, &want)) {
 				int n2;
 
-				/* Committed: sweep a cut over the follow-up. */
+				/* Committed: sweep a cut over the repeat. */
 				for (n2 = 0; n2 < MAX_CUTS; n2++) {
 					tmp = want;
 					seq_test_cut_after = n2;
-					int rc = s_set(root, &tmp, 0, 77);
-
+					rc = s_truncate(root, &tmp, 1);
 					seq_test_cut_after = -1;
 					bool f2 = seq_test_cut_fired;
 
 					seq_test_cut_fired = false;
 					remount();
 					zassert_ok(observe(root, &seen));
-					zassert_true(same(&seen, &want) || same(&seen, &tmp),
+					zassert_true(same(&seen, &want),
 						     "cap %u cuts %d/%d: torn", caps[c], n1, n2);
 					if (!f2) {
 						zassert_ok(rc);
@@ -423,6 +516,9 @@ ZTEST(seq_crash, test_cut_while_finishing_a_shrink)
 					}
 				}
 				zassert_true(n2 < MAX_CUTS);
+				zassert_equal(blob_db_count(), base + live,
+					      "cap %u cut %d: release not finished",
+					      caps[c], n1);
 			}
 
 			zassert_ok(ops->destroy(root));

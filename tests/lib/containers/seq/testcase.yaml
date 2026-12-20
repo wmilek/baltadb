@@ -1,14 +1,22 @@
 common:
   tags: [storage, blob_db, containers, seq]
   platform_allow: native_sim
+  # The crash sweeps cut every write of every mutation, and again every
+  # write of the mutation after it: about half a minute alone, more under a
+  # loaded twister run.
+  timeout: 300
 tests:
-  # 256 B payloads: 29 slots in one level, 29 x 32 in two.
+  # 256 B payloads: 29 slots in one level, 30 x 31 in two.
   lib.containers.seq: {}
   # 2016 B payloads and segmented objects: elements larger than a slot, and
-  # leaves of 252 slots.
+  # leaves of 251 slots.
   # On flash_area: UBI's smaller LEB cannot hold 2016 B payloads (see
   # tests/lib/blob_db/testcase.yaml).
   lib.containers.seq.large_payloads:
     extra_configs:
       - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
       - CONFIG_BLOB_DB_LARGE_PAYLOADS=y
+  # Inline storage off: every non-empty element spilled, at both depths.
+  lib.containers.seq.no_inline:
+    extra_configs:
+      - CONFIG_BLOB_CONTAINER_SEQ_INLINE_MAX=0

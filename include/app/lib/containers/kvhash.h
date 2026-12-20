@@ -48,15 +48,16 @@ void kvhash_set_inline_max(size_t key_max, size_t val_max);
 extern uint32_t kvhash_test_fp_mask;
 
 /**
- * @brief Cut power after this many flash writes (default -1: never).
+ * @brief Cut power after this many container flash writes (-1: never).
  *
- * Test builds only. Counts every blob_db update and delete kvhash issues;
- * when it reaches 0, that write and every later one fail with -EINTR and do
- * nothing, as if power had gone. blob_db writes are atomic, so cutting
- * between writes reaches every state a real power loss can leave. A test then
- * sets it back to -1 and remounts.
+ * Test builds only. One counter shared by every L2 container
+ * (kvhash_test_cut_after is an alias). Counts every blob_db update and delete
+ * a container issues; when it reaches 0, that write and every later one fail
+ * with -EINTR and do nothing, as if power had gone. blob_db writes are atomic,
+ * so cutting between writes reaches every state a real power loss can leave.
+ * A test then sets it back to -1 and remounts.
  */
-extern int kvhash_test_cut_after;
+extern int container_test_cut_after;
 
 /**
  * @brief Set when a cut refused a write; the test clears it.
@@ -64,7 +65,12 @@ extern int kvhash_test_cut_after;
  * The operation's return value cannot say this: a release after the commit
  * point swallows its error, so a cut there still returns 0.
  */
-extern bool kvhash_test_cut_fired;
+extern bool container_test_cut_fired;
+
+/** kvhash's name for the shared power-cut counter. */
+#define kvhash_test_cut_after container_test_cut_after
+/** kvhash's name for the shared power-cut flag. */
+#define kvhash_test_cut_fired container_test_cut_fired
 #endif
 
 #ifdef __cplusplus

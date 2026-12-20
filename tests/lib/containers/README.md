@@ -77,24 +77,29 @@ monikers, zero-length/binary records, reset and destroy.
 ## `seq/`
 
 The sparse indexed array (`doc/impl/l2_seq.md`), in its own build because it
-needs `CONFIG_BLOB_CONTAINER_SEQ_TEST_HOOKS`. Two scenarios: the 256 B default
-payload on UBI, and large payloads on `flash_area` (2016 B payloads, elements
-larger than one slot).
+needs `CONFIG_BLOB_CONTAINER_SEQ_TEST_HOOKS`. Three scenarios: the 256 B default
+payload on UBI, large payloads on `flash_area` (2016 B payloads, elements
+larger than one slot), and inline storage off
+(`CONFIG_BLOB_CONTAINER_SEQ_INLINE_MAX=0`).
 
 - **`seq`** (`src/main.c`) — the `shape_seq.h` contract at depth 1 and depth
   2: capacity picking the depth and `-EINVAL` past two levels, sparse
   set/get in any order, empty slot vs empty element, the `-ENOMEM` probe,
   `len` across set/del/truncate, `append` to `-EFBIG`, `next` with and without
-  buffers and across mutation, remount, and `destroy` returning
+  buffers and across mutation, small elements kept in their slot and large
+  ones in a blob (sticky once spilled), damaged roots (an inline length over
+  7, a wrapped capacity) answering `-EIO`, remount, and `destroy` returning
   `blob_db_count()` to its baseline.
-- **`seq_crash`** (`src/crash.c`) — `seq_test_cut_after` cuts power after N of
-  seq's writes, swept from 0 until the operation completes uncut, over 17
-  mutations (replace, fill, append, append opening a leaf, set past `len`
-  over a gap, del, truncate shrink/to-0/grow, at both depths), a second cut
-  while a mutation finishes an interrupted shrink, and destroy. After each cut
-  and a remount the sequence must be wholly old or wholly new, progress
-  monotonic, a retry and a further mutation must succeed, and destroy must
-  leave exactly the blobs there were before the sequence was created.
+- **`seq_crash`** (`src/crash.c`) — `seq_test_cut_after` (the power-cut
+  counter all containers share) cuts power after N of seq's writes, swept
+  from 0 until the operation completes uncut, over 32 mutations at both
+  depths: every inline/spilled transition, holes, appends (one opening a
+  leaf), set past `len`, del of both kinds, truncate shrink/to-0/grow. After
+  each cut a follow-up `set` (small, and large over a small slot) is swept the
+  same way, and a repeat `truncate` and destroy are swept on their own. After
+  each cut and a remount the sequence must be wholly old or wholly new,
+  progress monotonic, a retry must succeed, and destroy must leave exactly
+  the blobs there were before the sequence was created.
 
 ## Running
 

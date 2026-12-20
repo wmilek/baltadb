@@ -16,11 +16,14 @@
 #include <app/lib/blob_db.h>
 #include <app/lib/containers/seq.h>
 
-/* seq's geometry, from doc/impl/l2_seq.md: a 24 B root header, 8 B ids. */
-#define PAYLOAD    CONFIG_BLOB_DB_MAX_PAYLOAD_LEN
-#define ROOT_SLOTS ((PAYLOAD - 24) / 8)
-#define LEAF_SLOTS (PAYLOAD / 8)
-#define MAX_CAP    ((uint32_t)ROOT_SLOTS * LEAF_SLOTS)
+/* seq's geometry, from doc/impl/l2_seq.md: a 16 B root header, an 8 B pend
+ * word per array, 8 B slots and leaf ids. */
+#define PAYLOAD     CONFIG_BLOB_DB_MAX_PAYLOAD_LEN
+#define ROOT_SLOTS  ((PAYLOAD - 16 - 8) / 8)
+#define ROOT_LEAVES ((PAYLOAD - 16) / 8)
+#define LEAF_SLOTS  MIN((PAYLOAD - 8) / 8, 255)
+#define MAX_CAP     ((uint32_t)ROOT_LEAVES * LEAF_SLOTS)
+#define INLINE      CONFIG_BLOB_CONTAINER_SEQ_INLINE_MAX
 
 static const struct seq_ops *ops = &seq_array_ops;
 
@@ -232,8 +235,9 @@ ZTEST(seq, test_len_and_truncate)
 		uint64_t root = mk(cap);
 		size_t base = blob_db_count();
 
-		put(root, 0, 1, 4);
-		put(root, cap - 1, 2, 4);
+		/* Spilled elements, so releases show in blob_db_count(). */
+		put(root, 0, 1, 9);
+		put(root, cap - 1, 2, 9);
 		zassert_equal(len_of(root), cap);
 
 		/* del leaves len alone. */
@@ -242,10 +246,10 @@ ZTEST(seq, test_len_and_truncate)
 		expect_empty(root, cap - 1);
 
 		/* Shrink empties and releases. */
-		put(root, cap - 2, 3, 4);
+		put(root, cap - 2, 3, 9);
 		zassert_ok(ops->truncate(root, 1));
 		zassert_equal(len_of(root), 1);
-		expect(root, 0, 1, 4);
+		expect(root, 0, 1, 9);
 		zassert_equal(ops->get(root, cap - 2, NULL, 0, NULL), -ENOENT);
 		zassert_equal(blob_db_count(), base + 1 + (c == 1 ? 1 : 0),
 			      "only slot 0 (and its leaf) remain");
@@ -262,6 +266,62 @@ ZTEST(seq, test_len_and_truncate)
 		zassert_ok(ops->truncate(root, 0));
 		zassert_equal(len_of(root), 0);
 		zassert_equal(blob_db_count(), base, "truncate(0) releases all");
+	}
+}
+
+/* Elements of up to INLINE bytes live in their slot, larger ones in a blob
+ * of their own; a slot that holds a blob keeps it. */
+ZTEST(seq, test_inline_and_spilled)
+{
+	for (size_t c = 0; c < ARRAY_SIZE(caps); c++) {
+		uint32_t cap = caps[c];
+		uint64_t root = mk(cap);
+		size_t base = blob_db_count();
+		size_t leaf = (c == 1) ? 1 : 0;
+
+		put(root, 2, 0x10, INLINE);
+		zassert_ok(ops->set(root, 3, NULL, 0));
+		zassert_equal(blob_db_count(), base + leaf, "inline: no blob");
+		expect(root, 2, 0x10, INLINE);
+
+		/* Small -> large: the slot gets a blob. */
+		put(root, 2, 0x20, INLINE + 1);
+		zassert_equal(blob_db_count(), base + leaf + 1);
+		expect(root, 2, 0x20, INLINE + 1);
+
+		/* Large -> small: the blob stays, rewritten. */
+		put(root, 2, 0x30, 1);
+		zassert_equal(blob_db_count(), base + leaf + 1, "spill is sticky");
+		expect(root, 2, 0x30, 1);
+
+		/* del releases the blob; the slot is then inline again. */
+		zassert_ok(ops->del(root, 2));
+		zassert_equal(blob_db_count(), base + leaf);
+		put(root, 2, 0x40, INLINE);
+		zassert_equal(blob_db_count(), base + leaf);
+		expect(root, 2, 0x40, INLINE);
+
+		/* The probe reports an inline element's length too. */
+		size_t n = 0;
+
+		zassert_equal(ops->get(root, 2, NULL, 0, &n),
+			      INLINE > 0 ? -ENOMEM : 0);
+		zassert_equal(n, INLINE);
+		zassert_ok(ops->get(root, 3, NULL, 0, &n));
+		zassert_equal(n, 0);
+
+		/* A full sequence of small elements costs its arrays only. */
+		for (uint32_t i = 0; i < cap; i++) {
+			put(root, i, (uint8_t)i, MIN(INLINE, 4));
+		}
+		size_t arrays = c == 0 ? 0 : DIV_ROUND_UP(cap, LEAF_SLOTS);
+
+		if (INLINE > 0) {
+			zassert_equal(blob_db_count(), base + arrays,
+				      "%u small elements, no blobs", cap);
+		}
+		zassert_ok(ops->destroy(root));
+		zassert_equal(blob_db_count(), base - 1);
 	}
 }
 
@@ -413,6 +473,43 @@ ZTEST(seq, test_not_a_seq_root)
 	zassert_equal(ops->set(id, 0, "x", 1), -EIO);
 	zassert_equal(ops->destroy(id), -EIO);
 	zassert_equal(ops->len(blob_db_alloc_id(), &n), -ENOENT, "never built");
+}
+
+/* A root that parses but holds what seq never writes is -EIO, not a read
+ * outside the slot or past the root. */
+ZTEST(seq, test_damaged_root)
+{
+	uint64_t root = mk(4);
+	uint8_t buf[64];
+	size_t got = 0;
+	uint32_t n;
+	struct seq_info info;
+
+	/* Depth 1: header 16 B, pend 8 B, slot 0's tag at byte 31. */
+	zassert_ok(ops->set(root, 0, NULL, 0));
+	zassert_ok(blob_db_get(root, buf, sizeof(buf), &got));
+	zassert_equal(got, 32);
+
+	buf[31] = 0xbf; /* inline, 63 bytes */
+	zassert_ok(blob_db_update(root, buf, got));
+	zassert_equal(ops->get(root, 0, buf + 32, 32, NULL), -EIO);
+
+	zassert_ok(blob_db_get(root, buf, sizeof(buf), &got));
+	buf[31] = 0xc0; /* inline, pend flagged, but no pend id */
+	zassert_ok(blob_db_update(root, buf, got));
+	zassert_equal(ops->get(root, 0, NULL, 0, NULL), -EIO);
+
+	/* Depth 2 with a capacity past what two levels hold: the leaf count
+	 * must not wrap to 0 and pass a header-only root. */
+	static const uint8_t wrap[16] = {
+		'C', 'S', 'E', 'Q', 2, 2, 8, 2,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	};
+
+	zassert_ok(blob_db_update(root, wrap, sizeof(wrap)));
+	zassert_equal(ops->len(root, &n), -EIO);
+	zassert_equal(ops->stat(root, &info), -EIO);
+	zassert_equal(ops->get(root, 0xf0000000u, NULL, 0, NULL), -EIO);
 }
 
 ZTEST(seq, test_element_size_limit)

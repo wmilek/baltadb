@@ -2,47 +2,46 @@
  * Copyright (c) 2026
  * SPDX-License-Identifier: Apache-2.0
  *
- * seq — Sequence-shape container (seq_ops): a sparse array of slots, each
- * empty or naming one element blob, addressed by index. Built on blob_db.
+ * seq — Sequence-shape container (seq_ops): a sparse array of slots,
+ * addressed by index. A small element lives in its slot; a larger one is
+ * spilled to a blob of its own, which the slot names. Built on blob_db.
  *
  * Contract: include/app/lib/containers/shape_seq.h and
  * doc/layers/l2_containers.md §4.1. Design and crash analysis:
  * doc/impl/l2_seq.md.
  *
- * On-flash layout (v1)
+ * On-flash layout (v2)
  * --------------------
- *   root blob:
- *     [u32 magic 'CSEQ'] [u8 version] [u8 depth] [u16 leaf_slots]
- *     [u32 capacity] [u32 len] [u32 trim_from] [u32 reserved]
- *     [u64 child]*n
- *     (magic 'CSQD' instead means a destroy has committed and the children
- *      are still being released -- see seq_destroy)
- *   depth 1: n = capacity, child[i] is slot i: an element id, or 0
- *   depth 2: n = ceil(capacity / leaf_slots), child[j] is a leaf, or 0
- *   leaf blob:   [u64 slot_id]*leaf_slots
- *   element:     the caller's bytes, verbatim
+ *   root:  [u32 magic 'CSEQ'] [u8 version] [u8 depth] [u8 slot_bytes = 8]
+ *          [u8 leaf_slots] [u32 capacity] [u32 len]                   16 B
+ *          (magic 'CSQD' instead: a destroy has committed and the rest is
+ *           still being released -- see seq_destroy)
+ *     depth 1: then one array of slots, for the whole capacity
+ *     depth 2: then [u64 leaf]*ceil(capacity / leaf_slots), each a leaf id
+ *              or 0
+ *   leaf:  one array of slots, for leaf_slots indexes
+ *   array: [u64 pend] [slot]*k, k <= its slot count; the slots after the
+ *          last non-empty one are not stored and read as empty
+ *   slot:  8 bytes; byte 7 is a tag:
+ *     all zero               empty
+ *     tag & 0x80 (INL)       inline element: tag & 0x3f bytes at slot[0..]
+ *       tag & 0x40 (PEND)    ... unless the array's pend id resolves, in
+ *                            which case that blob is the element
+ *     otherwise              spilled: slot[0..8) is the element's blob id
+ *                            (bit 63 clear); one that does not resolve
+ *                            reads empty
  *
- * A slot is occupied when it is below len and its id resolves. Id 0, an id
- * reserved but never bound, and a deleted id all read as empty; so does any
- * slot at or past len, whatever it holds. A leaf id that does not resolve is
- * a leaf of empty slots. That encoding is what lets every mutation keep one
- * commit point without an intent blob: ids are written into their parent
- * *before* they are bound (blob_db_alloc_id reserves without writing), and
- * deleted *before* their parent forgets them, so a crash leaves either an id
- * that reads empty or a blob still named by its parent — never a blob that
- * nothing names.
+ * A slot is occupied when it is below len and does not read empty; slots at
+ * or past len read empty whatever they hold. A leaf id that does not resolve
+ * is a leaf of empty slots. That encoding gives every mutation one commit
+ * point without an intent blob: an id is written into its parent before it
+ * is bound (blob_db_alloc_id reserves without writing) and deleted before its
+ * parent forgets it, so a crash leaves an id that reads empty, never a blob
+ * that nothing names.
  *
- * Two rules keep the slots at or past len harmless:
- *
- *   - trim_from (when not TRIM_NONE) marks a truncate whose release did not
- *     finish. Every mutation first releases every id at or past it and then
- *     clears the mark, so an interrupted truncate is finished by whatever
- *     mutation comes next.
- *   - A fill at or past len binds its element before the root write that
- *     raises len, so a crash between the two leaves a bound element past len.
- *     Whenever len is raised over a gap (a set further out, a growing
- *     truncate), the gap is cleared first, so such residue can never become
- *     visible; and a set at its own index reuses it.
+ * Slots at or past len may hold elements a crash or an interrupted truncate
+ * left behind. They are invisible, and are released before len is raised
+ * over them, by the next truncate, and by destroy.
  *
  * Concurrency. Single-threaded, per the blob_db v1 contract: the two
  * payload-sized buffers are the containers' shared scratch
@@ -59,20 +58,29 @@
 #include <app/lib/blob_db.h>
 #include <app/lib/containers/seq.h>
 
+#include "container_part.h"
 #include "container_scratch.h"
 
 LOG_MODULE_REGISTER(seq, CONFIG_BLOB_CONTAINER_SEQ_LOG_LEVEL);
 
 #define SEQ_MAGIC        0x51455343u /* 'CSEQ' little-endian */
 #define SEQ_DYING        0x44515343u /* 'CSQD' — destroy committed */
-#define SEQ_VERSION      1
+#define SEQ_VERSION      2
 
 #define MAX_PAYLOAD      CONFIG_BLOB_DB_MAX_PAYLOAD_LEN
-#define HDR_LEN          24u
-#define ROOT_SLOTS       ((MAX_PAYLOAD - HDR_LEN) / 8u)
-#define LEAF_SLOTS       (MAX_PAYLOAD / 8u)
-#define MAX_CAPACITY     ((uint32_t)ROOT_SLOTS * LEAF_SLOTS)
-#define TRIM_NONE        0xffffffffu
+#define HDR_LEN          16u
+#define PEND_LEN         8u
+#define SLOT             8u
+#define ROOT_LEAVES      ((MAX_PAYLOAD - HDR_LEN) / 8u)
+#define ROOT_SLOTS       ((MAX_PAYLOAD - HDR_LEN - PEND_LEN) / SLOT)
+#define LEAF_SLOTS       MIN((MAX_PAYLOAD - PEND_LEN) / SLOT, 255u)
+#define MAX_CAPACITY     ((uint32_t)ROOT_LEAVES * LEAF_SLOTS)
+#define INLINE_MAX       MIN(CONFIG_BLOB_CONTAINER_SEQ_INLINE_MAX, SLOT - 1u)
+
+#define TAG(p)           ((p)[SLOT - 1u])
+#define T_INL            0x80u
+#define T_PEND           0x40u
+#define T_LEN            0x3fu
 
 #if defined(CONFIG_BLOB_DB_LARGE_PAYLOADS)
 #define ELEM_LIMIT       ((size_t)CONFIG_BLOB_DB_MAX_OBJECT_LEN)
@@ -80,184 +88,107 @@ LOG_MODULE_REGISTER(seq, CONFIG_BLOB_CONTAINER_SEQ_LOG_LEVEL);
 #define ELEM_LIMIT       ((size_t)MAX_PAYLOAD)
 #endif
 
-BUILD_ASSERT(ROOT_SLOTS >= 2, "MAX_PAYLOAD too small to hold a seq root");
-BUILD_ASSERT(LEAF_SLOTS <= 0xffffu, "leaf_slots is a u16 on flash");
+BUILD_ASSERT(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+	     "a slot's tag is the top byte of a spilled id");
+BUILD_ASSERT(ROOT_SLOTS >= 2 && LEAF_SLOTS >= 2,
+	     "MAX_PAYLOAD too small to hold a seq root");
 
-/*
- * Every flash write seq makes goes through these two, so a test can cut power
- * between any two of them (seq_test_cut_after). blob_db makes each write
- * atomic, so "between writes" is every state a power cut can leave.
- */
-#if defined(CONFIG_BLOB_CONTAINER_SEQ_TEST_HOOKS)
-int seq_test_cut_after = -1;
-bool seq_test_cut_fired;
-
-static int power_cut(void)
-{
-	if (seq_test_cut_after < 0) {
-		return 0;
-	}
-	if (seq_test_cut_after == 0) {
-		seq_test_cut_fired = true;
-		return -EINTR; /* power is off: this and every later write */
-	}
-	seq_test_cut_after--;
-	return 0;
-}
-#else
-static inline int power_cut(void)
-{
-	return 0;
-}
-#endif
-
-static int kv_update(uint64_t id, const void *payload, size_t len)
-{
-	int rc = power_cut();
-
-	return rc != 0 ? rc : blob_db_update(id, payload, len);
-}
-
-static int kv_delete(uint64_t id)
-{
-	int rc = power_cut();
-
-	return rc != 0 ? rc : blob_db_delete(id);
-}
-
-/* Delete a blob that may already be gone: gone is the resumed case. */
-static int release(uint64_t id)
-{
-	int rc = kv_delete(id);
-
-	return rc == -ENOENT ? 0 : rc;
-}
+#define kv_update cpart_update
+#define kv_delete cpart_delete
 
 /* The L2 containers' shared scratch (container_scratch.h): valid only within
  * one call. The root currently being worked on, and one leaf. */
 #define root_buf (container_scratch.a)
 #define leaf_buf (container_scratch.b)
 
-/* Host-order packed accessors, as in kvhash and blob_db. */
-static inline uint16_t get_u16(const uint8_t *p)
-{
-	uint16_t v;
-
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline void put_u16(uint8_t *p, uint16_t v)
-{
-	memcpy(p, &v, sizeof(v));
-}
-
-static inline uint32_t get_u32(const uint8_t *p)
-{
-	uint32_t v;
-
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline void put_u32(uint8_t *p, uint32_t v)
-{
-	memcpy(p, &v, sizeof(v));
-}
-
-static inline uint64_t get_u64(const uint8_t *p)
-{
-	uint64_t v;
-
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline void put_u64(uint8_t *p, uint64_t v)
-{
-	memcpy(p, &v, sizeof(v));
-}
-
 /* The root's header, decoded. Its children stay in root_buf. */
 struct sq {
 	bool dying;
 	uint8_t depth;
-	uint16_t leaf_slots;  /* depth 2 only */
+	uint8_t ls;           /* depth 2: slots per leaf */
 	uint32_t cap;
 	uint32_t len;
-	uint32_t trim;        /* TRIM_NONE, or the first slot still to release */
-	uint32_t n;           /* children in the root */
+	uint32_t n;           /* depth 2: leaves in the root */
 };
 
-static inline size_t root_len(const struct sq *q)
+/* Slots in one array: the whole capacity at depth 1, a leaf's at depth 2. */
+static inline uint32_t span(const struct sq *q)
 {
-	return HDR_LEN + (size_t)q->n * 8u;
+	return q->depth == 1 ? q->cap : q->ls;
 }
 
-static inline size_t leaf_len(const struct sq *q)
+static inline size_t arr_max(const struct sq *q)
 {
-	return (size_t)q->leaf_slots * 8u;
+	return PEND_LEN + (size_t)span(q) * SLOT;
 }
 
-static inline uint64_t child(uint32_t i)
+static inline uint8_t *slot(uint8_t *a, uint32_t s)
 {
-	return get_u64(&root_buf[HDR_LEN + (size_t)i * 8u]);
+	return &a[PEND_LEN + (size_t)s * SLOT];
 }
 
-static inline void set_child(uint32_t i, uint64_t id)
+static inline bool slot_empty(const uint8_t *p)
 {
-	put_u64(&root_buf[HDR_LEN + (size_t)i * 8u], id);
+	return get_u64(p) == 0;
 }
 
-static inline uint64_t leaf_get(uint32_t s)
+static inline uint64_t child(uint32_t li)
 {
-	return get_u64(&leaf_buf[(size_t)s * 8u]);
+	return get_u64(&root_buf[HDR_LEN + (size_t)li * 8u]);
 }
 
-static inline void leaf_set(uint32_t s, uint64_t id)
+static inline void set_child(uint32_t li, uint64_t id)
 {
-	put_u64(&leaf_buf[(size_t)s * 8u], id);
+	put_u64(&root_buf[HDR_LEN + (size_t)li * 8u], id);
 }
 
-static uint32_t children_for(uint8_t depth, uint32_t cap, uint16_t leaf_slots)
+/* Bytes of array @a worth storing: the pend word and up to the last
+ * non-empty slot. */
+static size_t arr_used(const struct sq *q, uint8_t *a)
 {
-	return depth == 1 ? cap : DIV_ROUND_UP(cap, leaf_slots);
-}
+	uint32_t k = span(q);
 
-/* Encode @q's header into root_buf, leaving the children as they are. */
-static void root_store(const struct sq *q)
-{
-	put_u32(&root_buf[0], q->dying ? SEQ_DYING : SEQ_MAGIC);
-	root_buf[4] = SEQ_VERSION;
-	root_buf[5] = q->depth;
-	put_u16(&root_buf[6], q->leaf_slots);
-	put_u32(&root_buf[8], q->cap);
-	put_u32(&root_buf[12], q->len);
-	put_u32(&root_buf[16], q->trim);
-	put_u32(&root_buf[20], 0);
+	while (k > 0 && slot_empty(slot(a, k - 1))) {
+		k--;
+	}
+	return PEND_LEN + (size_t)k * SLOT;
 }
 
 static int root_write(uint64_t root, const struct sq *q)
 {
-	root_store(q);
-	return kv_update(root, root_buf, root_len(q));
+	put_u32(&root_buf[0], q->dying ? SEQ_DYING : SEQ_MAGIC);
+	root_buf[4] = SEQ_VERSION;
+	root_buf[5] = q->depth;
+	root_buf[6] = SLOT;
+	root_buf[7] = q->depth == 2 ? q->ls : 0;
+	put_u32(&root_buf[8], q->cap);
+	put_u32(&root_buf[12], q->len);
+	return kv_update(root, root_buf,
+			 HDR_LEN + (q->depth == 1 ? arr_used(q, &root_buf[HDR_LEN])
+						  : (size_t)q->n * 8u));
+}
+
+/* Validate an array of @got bytes at @a, and zero the slots not stored. */
+static int arr_fill(const struct sq *q, uint8_t *a, size_t got)
+{
+	if (got < PEND_LEN || got > arr_max(q) || (got - PEND_LEN) % SLOT != 0) {
+		return -EIO;
+	}
+	memset(&a[got], 0, arr_max(q) - got);
+	return 0;
 }
 
 /*
- * Load and validate the root into root_buf. A root this build cannot hold
- * (larger than its payload cap, or with leaves larger than its leaf buffer)
- * is -EIO, as is anything that is not a seq root.
+ * Load and validate the root into root_buf. Anything that is not a seq root
+ * this build can hold is -EIO.
  */
 static int root_load_raw(uint64_t root, struct sq *q)
 {
 	size_t got = 0;
 	int rc = blob_db_get(root, root_buf, sizeof(root_buf), &got);
 
-	if (rc == -ENOMEM) {
-		return -EIO;
-	}
 	if (rc != 0) {
-		return rc;
+		return rc == -ENOMEM ? -EIO : rc;
 	}
 	if (got < HDR_LEN) {
 		return -EIO;
@@ -265,39 +196,29 @@ static int root_load_raw(uint64_t root, struct sq *q)
 
 	uint32_t magic = get_u32(&root_buf[0]);
 
-	if (magic != SEQ_MAGIC && magic != SEQ_DYING) {
+	if ((magic != SEQ_MAGIC && magic != SEQ_DYING) ||
+	    root_buf[4] != SEQ_VERSION || root_buf[6] != SLOT) {
 		return -EIO;
 	}
-	if (root_buf[4] != SEQ_VERSION) {
-		return -EIO;
-	}
-
 	q->dying = (magic == SEQ_DYING);
 	q->depth = root_buf[5];
-	q->leaf_slots = get_u16(&root_buf[6]);
+	q->ls = root_buf[7];
 	q->cap = get_u32(&root_buf[8]);
 	q->len = get_u32(&root_buf[12]);
-	q->trim = get_u32(&root_buf[16]);
-
+	if (q->cap == 0 || q->cap > MAX_CAPACITY || q->len > q->cap) {
+		return -EIO;
+	}
 	if (q->depth == 1) {
-		if (q->leaf_slots != 0) {
+		if (q->ls != 0 || q->cap > ROOT_SLOTS) {
 			return -EIO;
 		}
-	} else if (q->depth == 2) {
-		if (q->leaf_slots == 0 || q->leaf_slots > LEAF_SLOTS) {
-			return -EIO;
-		}
-	} else {
+		return arr_fill(q, &root_buf[HDR_LEN], got - HDR_LEN);
+	}
+	if (q->depth != 2 || q->ls == 0 || q->ls > LEAF_SLOTS) {
 		return -EIO;
 	}
-	if (q->cap == 0) {
-		return -EIO;
-	}
-	q->n = children_for(q->depth, q->cap, q->leaf_slots);
-	if (q->n > ROOT_SLOTS || got != root_len(q)) {
-		return -EIO;
-	}
-	if (q->len > q->cap || (q->trim != TRIM_NONE && q->trim > q->cap)) {
+	q->n = DIV_ROUND_UP(q->cap, q->ls);
+	if (q->n > ROOT_LEAVES || got != HDR_LEN + (size_t)q->n * 8u) {
 		return -EIO;
 	}
 	return 0;
@@ -309,381 +230,299 @@ static int root_load(uint64_t root, struct sq *q)
 {
 	int rc = root_load_raw(root, q);
 
-	if (rc != 0) {
-		return rc;
-	}
-	return q->dying ? -ENOENT : 0;
+	return rc != 0 ? rc : (q->dying ? -ENOENT : 0);
 }
 
-/* Load leaf @lid into leaf_buf. -ENOENT means a leaf of empty slots: an id
- * reserved but never bound, or one already released. */
-static int leaf_load(const struct sq *q, uint64_t lid)
+/* Array @li: the root's own at depth 1, else leaf @li in leaf_buf. *a is NULL
+ * when the leaf does not exist (all its slots read empty). */
+static int arr_load(const struct sq *q, uint32_t li, uint8_t **a)
 {
-	size_t got = 0;
-	int rc = blob_db_get(lid, leaf_buf, sizeof(leaf_buf), &got);
-
-	if (rc == -ENOMEM) {
-		return -EIO;
-	}
-	if (rc != 0) {
-		return rc;
-	}
-	return got == leaf_len(q) ? 0 : -EIO;
-}
-
-/* The id held by slot @i (0 for none). At depth 2 leaves leaf_buf holding its
- * leaf when one exists. */
-static int slot_id(const struct sq *q, uint32_t i, uint64_t *id)
-{
+	*a = NULL;
 	if (q->depth == 1) {
-		*id = child(i);
+		*a = &root_buf[HDR_LEN];
 		return 0;
 	}
 
-	uint64_t lid = child(i / q->leaf_slots);
+	uint64_t lid = child(li);
+	size_t got = 0;
 	int rc;
 
-	*id = 0;
 	if (lid == 0) {
 		return 0;
 	}
-	rc = leaf_load(q, lid);
+	rc = blob_db_get(lid, leaf_buf, sizeof(leaf_buf), &got);
 	if (rc == -ENOENT) {
 		return 0;
 	}
 	if (rc != 0) {
-		return rc;
+		return rc == -ENOMEM ? -EIO : rc;
 	}
-	*id = leaf_get(i % q->leaf_slots);
-	return 0;
-}
-
-/*
- * Copy element @id out, or probe it when @out_sz is 0. -ENOENT means the slot
- * reads empty. On -ENOMEM @out_len gets the true length.
- */
-static int elem_read(uint64_t id, void *out, size_t out_sz, size_t *out_len)
-{
-	size_t got = 0;
-	int rc;
-
-	if (out_sz == 0) {
-		rc = blob_db_size(id, &got);
-		if (rc != 0) {
-			return rc;
-		}
-		if (out_len) {
-			*out_len = got;
-		}
-		return got == 0 ? 0 : -ENOMEM;
-	}
-
-	rc = blob_db_get(id, out, out_sz, &got);
+	rc = arr_fill(q, leaf_buf, got);
 	if (rc == 0) {
-		if (out_len) {
-			*out_len = got;
-		}
-		return 0;
-	}
-	if (rc == -ENOMEM) {
-		rc = blob_db_size(id, &got);
-		if (rc != 0) {
-			return rc;
-		}
-		if (out_len) {
-			*out_len = got;
-		}
-		return -ENOMEM;
+		*a = leaf_buf;
 	}
 	return rc;
 }
 
-/*
- * Finish a truncate whose release did not complete: release every id at or
- * past q->trim — elements before the slots naming them, a leaf after its
- * elements — then clear the mark with one root write. Anything past len was
- * invisible already, so nothing here changes what a reader sees; a failure
- * leaves the mark for the next mutation, and root_buf must not be reused.
- */
-static int finish_trim(uint64_t root, struct sq *q)
+static int arr_write(uint64_t root, const struct sq *q, uint32_t li, uint8_t *a)
 {
-	if (q->trim == TRIM_NONE) {
-		return 0;
-	}
-
-	uint32_t from = q->trim;
-	int first_err = 0;
-	int rc;
-
-	if (q->depth == 1) {
-		for (uint32_t i = from; i < q->cap; i++) {
-			uint64_t id = child(i);
-
-			if (id == 0) {
-				continue;
-			}
-			rc = release(id);
-			if (rc != 0) {
-				first_err = first_err ? first_err : rc;
-				continue;
-			}
-			set_child(i, 0);
-		}
-	} else {
-		uint32_t ls = q->leaf_slots;
-
-		for (uint32_t li = from / ls; li < q->n; li++) {
-			uint64_t lid = child(li);
-			uint32_t base = li * ls;
-			uint32_t s0 = from > base ? from - base : 0;
-			bool all_released = true;
-			bool dirty = false;
-
-			if (lid == 0) {
-				continue;
-			}
-			rc = leaf_load(q, lid);
-			if (rc == -ENOENT) {
-				set_child(li, 0); /* nothing on flash to name */
-				continue;
-			}
-			if (rc != 0) {
-				first_err = first_err ? first_err : rc;
-				continue;
-			}
-			for (uint32_t s = s0; s < ls; s++) {
-				uint64_t id = leaf_get(s);
-
-				if (id == 0) {
-					continue;
-				}
-				rc = release(id);
-				if (rc != 0) {
-					first_err = first_err ? first_err : rc;
-					all_released = false;
-					continue;
-				}
-				leaf_set(s, 0);
-				dirty = true;
-			}
-			if (!all_released) {
-				continue; /* the leaf still names what is left */
-			}
-			if (s0 == 0) {
-				rc = release(lid);
-				if (rc != 0) {
-					first_err = first_err ? first_err : rc;
-					continue;
-				}
-				set_child(li, 0);
-			} else if (dirty) {
-				rc = kv_update(lid, leaf_buf, leaf_len(q));
-				if (rc != 0) {
-					first_err = first_err ? first_err : rc;
-				}
-			}
-		}
-	}
-
-	if (first_err != 0) {
-		return first_err;
-	}
-	q->trim = TRIM_NONE;
-	return root_write(root, q);
+	return q->depth == 1 ? root_write(root, q)
+			     : kv_update(child(li), a, arr_used(q, a));
 }
 
 /*
- * Make sure slots [lo, hi), all at or past len, hold no id, before len is
- * raised over them. Normally they hold none and this only reads the leaves
- * that exist; ids found are crash residue and are released. At depth 1 the
- * cleared slots are in root_buf only, and the caller's root write stores
- * them.
+ * Load array @li for a mutation, settling a leftover pend first: when the
+ * pend id resolves, the flagged slot becomes that spilled id; otherwise the
+ * flag and the reserved, never bound, pend id are dropped. Readers see no
+ * change either way. The settled array is written before anything else, so
+ * no later step can expose the stale inline bytes.
  */
-static int gap_clear(const struct sq *q, uint32_t lo, uint32_t hi)
+static int arr_load_mut(uint64_t root, const struct sq *q, uint32_t li,
+			uint8_t **a)
 {
+	int rc = arr_load(q, li, a);
+	uint64_t pid;
+
+	if (rc != 0 || *a == NULL || (pid = get_u64(*a)) == 0) {
+		return rc;
+	}
+
+	size_t sz;
+
+	rc = blob_db_size(pid, &sz);
+	if (rc != 0 && rc != -ENOENT) {
+		return rc;
+	}
+	for (uint32_t s = 0; s < span(q); s++) {
+		uint8_t *p = slot(*a, s);
+
+		if ((TAG(p) & (T_INL | T_PEND)) != (T_INL | T_PEND)) {
+			continue;
+		}
+		if (rc == 0) {
+			put_u64(p, pid);
+		} else {
+			TAG(p) &= ~T_PEND;
+		}
+		put_u64(*a, 0);
+		return arr_write(root, q, li, *a);
+	}
+	return -EIO; /* a pend id and no slot waiting for it */
+}
+
+/* Copy the element in slot @p of array @a out; -ENOENT when it reads empty. */
+static int slot_read(const uint8_t *a, const uint8_t *p,
+		     void *out, size_t out_sz, size_t *out_len)
+{
+	uint8_t t = TAG(p);
 	int rc;
 
-	if (lo >= hi) {
-		return 0;
+	if (!(t & T_INL)) {
+		uint64_t id = get_u64(p);
+
+		return id == 0 ? -ENOENT : cpart_read(id, out, out_sz, out_len);
 	}
-	if (q->depth == 1) {
-		for (uint32_t i = lo; i < hi; i++) {
-			uint64_t id = child(i);
+	size_t n = t & T_LEN;
 
-			if (id == 0) {
-				continue;
-			}
-			rc = release(id);
-			if (rc != 0) {
-				return rc;
-			}
-			set_child(i, 0);
-		}
-		return 0;
+	if (n > SLOT - 1u || ((t & T_PEND) && get_u64(a) == 0)) {
+		return -EIO; /* not a slot seq writes */
 	}
-
-	uint32_t ls = q->leaf_slots;
-
-	for (uint32_t li = lo / ls; li <= (hi - 1) / ls; li++) {
-		uint64_t lid = child(li);
-		uint32_t base = li * ls;
-		uint32_t s0 = MAX(lo, base) - base;
-		uint32_t s1 = MIN(hi, base + ls) - base;
-		bool dirty = false;
-
-		if (lid == 0) {
-			continue;
-		}
-		rc = leaf_load(q, lid);
-		if (rc == -ENOENT) {
-			continue;
-		}
-		if (rc != 0) {
+	if (t & T_PEND) {
+		rc = cpart_read(get_u64(a), out, out_sz, out_len);
+		if (rc != -ENOENT) {
 			return rc;
 		}
-		for (uint32_t s = s0; s < s1; s++) {
-			uint64_t id = leaf_get(s);
+	}
 
-			if (id == 0) {
-				continue;
-			}
-			rc = release(id);
-			if (rc != 0) {
-				return rc;
-			}
-			leaf_set(s, 0);
-			dirty = true;
-		}
-		if (dirty) {
-			rc = kv_update(lid, leaf_buf, leaf_len(q));
-			if (rc != 0) {
-				return rc;
-			}
-		}
+	if (out_len != NULL) {
+		*out_len = n;
+	}
+	if (n > out_sz) {
+		return -ENOMEM;
+	}
+	if (n != 0) {
+		memcpy(out, p, n);
 	}
 	return 0;
 }
 
 /*
- * Load the root for a mutation, check @index (when not NULL) against the
- * capacity, and finish any pending trim.
+ * Release every element in slots [lo, hi), all at or past len: spilled ids
+ * before the slots naming them, a leaf after its slots. Used for the gap
+ * before len is raised over it, after a shrink, and by destroy.
+ *
+ * At depth 1 the cleared slots are in root_buf, and a released leaf's child
+ * is zeroed in root_buf: *root_dirty tells the caller its root write has
+ * something to store. Partially covered leaves are rewritten here.
  */
-static int mut_begin(uint64_t root, struct sq *q, const uint32_t *index)
+static int release_range(uint64_t root, struct sq *q, uint32_t lo, uint32_t hi,
+			 bool *root_dirty)
 {
-	int rc = root_load(root, q);
+	uint32_t ls = span(q);
+	int first_err = 0;
+	int rc;
 
-	if (rc != 0) {
-		return rc;
+	for (uint32_t li = lo / ls; lo < hi && li * ls < hi; li++) {
+		uint32_t base = li * ls;
+		uint32_t s1 = MIN(hi - base, ls);
+		bool all = true;
+		bool dirty = false;
+		uint8_t *a;
+
+		rc = arr_load_mut(root, q, li, &a);
+		if (rc != 0) {
+			first_err = first_err ? first_err : rc;
+			continue;
+		}
+		if (a == NULL) {
+			continue;
+		}
+		for (uint32_t s = lo > base ? lo - base : 0; s < s1; s++) {
+			uint8_t *p = slot(a, s);
+
+			if (slot_empty(p)) {
+				continue;
+			}
+			if (!(TAG(p) & T_INL)) {
+				rc = cpart_release(get_u64(p));
+				if (rc != 0) {
+					first_err = first_err ? first_err : rc;
+					all = false;
+					continue;
+				}
+			}
+			put_u64(p, 0);
+			dirty = true;
+		}
+		if (q->depth == 1) {
+			*root_dirty = *root_dirty || dirty;
+			continue;
+		}
+		if (!all) {
+			continue; /* the leaf still names what is left */
+		}
+		rc = 0;
+		if (lo <= base && hi >= MIN(base + ls, q->cap)) {
+			rc = cpart_release(child(li));
+			if (rc == 0) {
+				set_child(li, 0);
+				*root_dirty = true;
+			}
+		} else if (dirty) {
+			rc = arr_write(root, q, li, a);
+		}
+		if (rc != 0) {
+			first_err = first_err ? first_err : rc;
+		}
 	}
-	if (index != NULL && *index >= q->cap) {
-		return -EINVAL;
-	}
-	return finish_trim(root, q);
+	return first_err;
 }
 
 /*
  * Store @data in slot @i (below the capacity). Order and commit point:
  *
- *   slot occupied (its id resolves):
- *       update the element in place                  COMMIT if i < len
- *   slot empty:
- *       reserve an id; write the arrays naming it, top-down (a new leaf is
- *       itself reserved and named by the root before it is written);
- *       bind the element                             COMMIT if i < len
- *   i >= len, either way:
- *       clear the gap [len, i) first, and finish with a root write of the
- *       new len                                      COMMIT
+ *   slot spilled and its id resolves: update that blob in place, whatever
+ *     the new length (a spilled slot stays spilled)            COMMIT
+ *   small element (<= INLINE_MAX): write the array             COMMIT
+ *   large element, slot empty: reserve an id, write the array naming it,
+ *     bind the element                                          COMMIT
+ *   large element over an inline one: reserve an id, write the array with
+ *     it as pend and the slot flagged, bind the element (COMMIT), write the
+ *     array moving the id into the slot (tidying)
  *
- * Until its commit every step is invisible: an unbound id reads empty, and
- * anything at or past len is ignored.
+ * A new leaf is first reserved and named by a root write. When i >= len the
+ * commit is instead a final root write of the new len, after the gap
+ * [len, i) has been released (at depth 1, an inline element and the new len
+ * go in one root write). Until its commit every step is invisible.
  */
 static int do_set(uint64_t root, struct sq *q, uint32_t i,
 		  const void *data, size_t dlen)
 {
-	uint32_t old_len = q->len;
-	uint64_t id = 0;
-	uint64_t lid = 0;
-	uint32_t li = 0;
-	uint32_t s = i;
-	bool leaf_live = false;
+	uint32_t ls = span(q);
+	uint32_t li = i / ls;
+	bool raise = i >= q->len;
+	bool root_dirty = false;
+	uint8_t *a;
+	uint8_t *p;
 	int rc;
 
-	if (i > old_len) {
-		rc = gap_clear(q, old_len, i);
+	if (i > q->len) {
+		rc = release_range(root, q, q->len, i, &root_dirty);
 		if (rc != 0) {
 			return rc;
 		}
 	}
-
-	if (q->depth == 1) {
-		id = child(i);
-	} else {
-		li = i / q->leaf_slots;
-		s = i % q->leaf_slots;
-		lid = child(li);
-		if (lid != 0) {
-			rc = leaf_load(q, lid);
-			if (rc == 0) {
-				leaf_live = true;
-			} else if (rc != -ENOENT) {
-				return rc;
-			}
-		}
-		id = leaf_live ? leaf_get(s) : 0;
+	rc = arr_load_mut(root, q, li, &a);
+	if (rc != 0) {
+		return rc;
 	}
+	if (a == NULL) {
+		uint64_t lid = blob_db_alloc_id();
 
-	if (id != 0) {
-		size_t sz;
-
-		rc = blob_db_size(id, &sz);
-		if (rc == 0) {
-			rc = kv_update(id, data, dlen);
-			if (rc != 0 || i < old_len) {
-				return rc;
-			}
-			q->len = i + 1;
-			return root_write(root, q);
+		if (lid == 0) {
+			return -ENOSPC;
 		}
-		if (rc != -ENOENT) {
-			return rc;
-		}
-		/* Reads empty: never bind it again (L1 D3), take a fresh id. */
-	}
-
-	uint64_t nid = blob_db_alloc_id();
-
-	if (nid == 0) {
-		return -ENOSPC;
-	}
-
-	if (q->depth == 1) {
-		set_child(i, nid);
+		set_child(li, lid);
 		rc = root_write(root, q);
 		if (rc != 0) {
 			return rc;
 		}
-	} else {
-		if (!leaf_live) {
-			lid = blob_db_alloc_id();
-			if (lid == 0) {
-				return -ENOSPC;
-			}
-			set_child(li, lid);
-			rc = root_write(root, q);
-			if (rc != 0) {
-				return rc;
-			}
-			memset(leaf_buf, 0, leaf_len(q));
+		a = leaf_buf;
+		memset(a, 0, arr_max(q));
+	}
+	p = slot(a, i % ls);
+
+	if (!slot_empty(p) && !(TAG(p) & T_INL)) {
+		size_t sz;
+
+		rc = blob_db_size(get_u64(p), &sz);
+		if (rc == 0) {
+			rc = kv_update(get_u64(p), data, dlen);
+			goto commit;
 		}
-		leaf_set(s, nid);
-		rc = kv_update(lid, leaf_buf, leaf_len(q));
-		if (rc != 0) {
+		if (rc != -ENOENT) {
 			return rc;
 		}
+		put_u64(p, 0); /* reads empty: never bind it again (L1 D3) */
 	}
 
-	rc = kv_update(nid, data, dlen);
-	if (rc != 0 || i < old_len) {
+	if (dlen <= INLINE_MAX) {
+		put_u64(p, 0);
+		if (dlen != 0) {
+			memcpy(p, data, dlen);
+		}
+		TAG(p) = T_INL | dlen;
+		if (raise && q->depth == 1) {
+			q->len = i + 1;
+			return root_write(root, q); /* COMMIT: slot and len */
+		}
+		rc = arr_write(root, q, li, a);
+		goto commit;
+	}
+
+	uint64_t nid = blob_db_alloc_id();
+	bool pend = !raise && (TAG(p) & T_INL);
+
+	if (nid == 0 || (nid >> 63) != 0) {
+		return -ENOSPC; /* bit 63 would read as a tag */
+	}
+	if (pend) {
+		put_u64(a, nid);
+		TAG(p) |= T_PEND;
+	} else {
+		put_u64(p, nid);
+	}
+	rc = arr_write(root, q, li, a);
+	if (rc == 0) {
+		rc = kv_update(nid, data, dlen);
+	}
+	if (rc == 0 && pend) {
+		put_u64(a, 0);
+		put_u64(p, nid);
+		(void)arr_write(root, q, li, a); /* tidying: settled on next use */
+	}
+commit:
+	if (rc != 0 || !raise) {
 		return rc;
 	}
 	q->len = i + 1;
@@ -694,30 +533,17 @@ static int do_set(uint64_t root, struct sq *q, uint32_t i,
 
 static int seq_create(uint64_t root, const struct seq_config *cfg)
 {
-	uint32_t cap = (cfg != NULL && cfg->max_elems != 0) ? cfg->max_elems
-							     : ROOT_SLOTS;
-	struct sq q = {
-		.dying = false,
-		.len = 0,
-		.trim = TRIM_NONE,
-		.cap = cap,
-	};
-	int rc;
+	struct sq q = { 0 };
 
-	if (cap > MAX_CAPACITY) {
+	q.cap = (cfg != NULL && cfg->max_elems != 0) ? cfg->max_elems : ROOT_SLOTS;
+	if (q.cap > MAX_CAPACITY) {
 		return -EINVAL; /* nothing written: validation is arithmetic */
 	}
-	q.depth = cap <= ROOT_SLOTS ? 1 : 2;
-	q.leaf_slots = q.depth == 2 ? LEAF_SLOTS : 0;
-	q.n = children_for(q.depth, cap, q.leaf_slots);
-
-	memset(root_buf, 0, root_len(&q));
-	rc = root_write(root, &q);
-	if (rc == 0) {
-		LOG_DBG("created seq root=%llu depth=%u capacity=%u",
-			(unsigned long long)root, q.depth, cap);
-	}
-	return rc;
+	q.depth = q.cap <= ROOT_SLOTS ? 1 : 2;
+	q.ls = q.depth == 2 ? LEAF_SLOTS : 0;
+	q.n = q.depth == 2 ? DIV_ROUND_UP(q.cap, q.ls) : 0;
+	memset(root_buf, 0, sizeof(root_buf));
+	return root_write(root, &q);
 }
 
 static int seq_stat(uint64_t root, struct seq_info *out)
@@ -729,13 +555,12 @@ static int seq_stat(uint64_t root, struct seq_info *out)
 		return -EINVAL;
 	}
 	rc = root_load(root, &q);
-	if (rc != 0) {
-		return rc;
+	if (rc == 0) {
+		out->depth = q.depth;
+		out->capacity = q.cap;
+		out->elem_bytes_limit = ELEM_LIMIT;
 	}
-	out->depth = q.depth;
-	out->capacity = q.cap;
-	out->elem_bytes_limit = ELEM_LIMIT;
-	return 0;
+	return rc;
 }
 
 static int seq_len(uint64_t root, uint32_t *out_len)
@@ -747,41 +572,43 @@ static int seq_len(uint64_t root, uint32_t *out_len)
 		return -EINVAL;
 	}
 	rc = root_load(root, &q);
-	if (rc != 0) {
-		return rc;
+	if (rc == 0) {
+		*out_len = q.len;
 	}
-	*out_len = q.len;
-	return 0;
+	return rc;
+}
+
+/* Load the root for an op on slot @index: -EINVAL past the capacity. */
+static int at_load(uint64_t root, struct sq *q, uint32_t index)
+{
+	int rc = root_load(root, q);
+
+	return rc != 0 ? rc : (index >= q->cap ? -EINVAL : 0);
 }
 
 static int seq_get(uint64_t root, uint32_t index,
 		   void *out, size_t out_sz, size_t *out_len)
 {
 	struct sq q;
-	uint64_t id;
+	uint8_t *a;
 	int rc;
 
 	if (out == NULL && out_sz != 0) {
 		return -EINVAL;
 	}
-	rc = root_load(root, &q);
+	rc = at_load(root, &q, index);
 	if (rc != 0) {
 		return rc;
-	}
-	if (index >= q.cap) {
-		return -EINVAL;
 	}
 	if (index >= q.len) {
 		return -ENOENT;
 	}
-	rc = slot_id(&q, index, &id);
+	rc = arr_load(&q, index / span(&q), &a);
 	if (rc != 0) {
 		return rc;
 	}
-	if (id == 0) {
-		return -ENOENT;
-	}
-	return elem_read(id, out, out_sz, out_len);
+	return a == NULL ? -ENOENT
+			 : slot_read(a, slot(a, index % span(&q)), out, out_sz, out_len);
 }
 
 static int seq_set(uint64_t root, uint32_t index, const void *data, size_t len)
@@ -792,11 +619,8 @@ static int seq_set(uint64_t root, uint32_t index, const void *data, size_t len)
 	if ((data == NULL && len != 0) || len > ELEM_LIMIT) {
 		return -EINVAL;
 	}
-	rc = mut_begin(root, &q, &index);
-	if (rc != 0) {
-		return rc;
-	}
-	return do_set(root, &q, index, data, len);
+	rc = at_load(root, &q, index);
+	return rc != 0 ? rc : do_set(root, &q, index, data, len);
 }
 
 static int seq_append(uint64_t root, const void *data, size_t len,
@@ -809,7 +633,7 @@ static int seq_append(uint64_t root, const void *data, size_t len,
 	if ((data == NULL && len != 0) || len > ELEM_LIMIT) {
 		return -EINVAL;
 	}
-	rc = mut_begin(root, &q, NULL);
+	rc = root_load(root, &q);
 	if (rc != 0) {
 		return rc;
 	}
@@ -825,86 +649,93 @@ static int seq_append(uint64_t root, const void *data, size_t len,
 }
 
 /*
- * Delete. The element's delete is the commit: from then on the slot names an
- * id that reads empty. Clearing the slot afterwards is tidying; its failure
- * leaves a slot that still reads empty, so it is logged, not returned.
+ * Delete. Inline: the array write is the commit. Spilled: the blob's delete
+ * is the commit; clearing the slot afterwards is tidying, and a slot naming
+ * a deleted id reads empty anyway.
  */
 static int seq_del(uint64_t root, uint32_t index)
 {
 	struct sq q;
-	uint64_t id;
+	uint32_t li;
+	uint8_t *a;
+	uint8_t *p;
 	int rc;
 
-	rc = mut_begin(root, &q, &index);
+	rc = at_load(root, &q, index);
 	if (rc != 0) {
 		return rc;
 	}
 	if (index >= q.len) {
 		return -ENOENT;
 	}
-	rc = slot_id(&q, index, &id);
+	li = index / span(&q);
+	rc = arr_load_mut(root, &q, li, &a);
 	if (rc != 0) {
 		return rc;
 	}
-	if (id == 0) {
+	if (a == NULL) {
 		return -ENOENT;
 	}
-	rc = kv_delete(id);
+	p = slot(a, index % span(&q));
+	if (slot_empty(p)) {
+		return -ENOENT;
+	}
+	if (TAG(p) & T_INL) {
+		put_u64(p, 0);
+		return arr_write(root, &q, li, a); /* COMMIT */
+	}
+	rc = kv_delete(get_u64(p));
 	if (rc != 0) {
 		return rc; /* -ENOENT: the slot was already empty */
 	}
-
-	if (q.depth == 1) {
-		set_child(index, 0);
-		rc = root_write(root, &q);
-	} else {
-		leaf_set(index % q.leaf_slots, 0);
-		rc = kv_update(child(index / q.leaf_slots), leaf_buf, leaf_len(&q));
-	}
-	if (rc != 0) {
-		LOG_WRN("root=%llu: slot %u released but not cleared: %d",
-			(unsigned long long)root, index, rc);
-	}
+	put_u64(p, 0);
+	(void)arr_write(root, &q, li, a); /* tidying */
 	return 0;
 }
 
 /*
- * Truncate. Growing raises len over a gap that is cleared first. Shrinking
- * commits the new len together with the trim mark in one root write, then
- * releases everything past it (finish_trim); if that is cut short, the next
- * mutation finishes it.
+ * Truncate. Growing raises len over a gap released first. Shrinking commits
+ * the new len with one root write, then releases every slot at or past it. A
+ * repeat, at any length, finishes a release that was cut short; so do a set
+ * past len (the gap) and destroy.
  */
 static int seq_truncate(uint64_t root, uint32_t new_len)
 {
 	struct sq q;
+	bool root_dirty = false;
 	int rc;
 
-	rc = mut_begin(root, &q, NULL);
+	rc = root_load(root, &q);
 	if (rc != 0) {
 		return rc;
 	}
 	if (new_len > q.cap) {
 		return -EINVAL;
 	}
-	if (new_len == q.len) {
-		return 0;
-	}
 	if (new_len > q.len) {
-		rc = gap_clear(&q, q.len, new_len);
+		rc = release_range(root, &q, q.len, new_len, &root_dirty);
 		if (rc != 0) {
 			return rc;
 		}
 		q.len = new_len;
-		return root_write(root, &q);
+		return root_write(root, &q); /* COMMIT */
 	}
+	bool shrink = new_len < q.len;
 
-	q.len = new_len;
-	q.trim = new_len;
-	rc = root_write(root, &q); /* commit */
-	if (rc != 0) {
-		return rc;
+	if (shrink) {
+		q.len = new_len;
+		rc = root_write(root, &q); /* COMMIT */
+		if (rc != 0) {
+			return rc;
+		}
 	}
-	return finish_trim(root, &q);
+	rc = release_range(root, &q, new_len, q.cap, &root_dirty);
+	if (rc == 0 && root_dirty) {
+		rc = root_write(root, &q);
+	}
+	/* Past the commit -ENOSPC no longer means "nothing changed": the length
+	 * is new and a repeat finishes the release. */
+	return (shrink && rc == -ENOSPC) ? -EIO : rc;
 }
 
 static int seq_next(uint64_t root, uint32_t from, uint32_t *out_index,
@@ -921,60 +752,30 @@ static int seq_next(uint64_t root, uint32_t from, uint32_t *out_index,
 		return rc;
 	}
 
-	uint32_t end = q.len;
+	uint32_t ls = span(&q);
 
-	if (from >= end) {
-		return -ENODATA;
-	}
+	for (uint32_t i = from; i < q.len; ) {
+		uint32_t base = i - i % ls;
+		uint32_t end = MIN(q.len, base + ls);
+		uint8_t *a;
 
-	if (q.depth == 1) {
-		for (uint32_t i = from; i < end; i++) {
-			uint64_t id = child(i);
-
-			if (id == 0) {
-				continue;
-			}
-			rc = elem_read(id, out, out_sz, out_len);
-			if (rc == -ENOENT) {
-				continue;
-			}
-			*out_index = i;
-			return rc;
-		}
-		return -ENODATA;
-	}
-
-	uint32_t ls = q.leaf_slots;
-
-	for (uint32_t li = from / ls; li <= (end - 1) / ls; li++) {
-		uint64_t lid = child(li);
-		uint32_t base = li * ls;
-		uint32_t s0 = MAX(from, base) - base;
-		uint32_t s1 = MIN(end, base + ls) - base;
-
-		if (lid == 0) {
-			continue;
-		}
-		rc = leaf_load(&q, lid);
-		if (rc == -ENOENT) {
-			continue;
-		}
+		rc = arr_load(&q, i / ls, &a);
 		if (rc != 0) {
 			return rc;
 		}
-		for (uint32_t s = s0; s < s1; s++) {
-			uint64_t id = leaf_get(s);
+		for (; a != NULL && i < end; i++) {
+			const uint8_t *p = slot(a, i - base);
 
-			if (id == 0) {
+			if (slot_empty(p)) {
 				continue;
 			}
-			rc = elem_read(id, out, out_sz, out_len);
-			if (rc == -ENOENT) {
-				continue;
+			rc = slot_read(a, p, out, out_sz, out_len);
+			if (rc != -ENOENT) {
+				*out_index = i;
+				return rc;
 			}
-			*out_index = base + s;
-			return rc;
 		}
+		i = base + ls;
 	}
 	return -ENODATA;
 }
@@ -982,14 +783,13 @@ static int seq_next(uint64_t root, uint32_t from, uint32_t *out_index,
 /*
  * Destroy is resumable. Marking the root 'CSQD' is the commit point: after it
  * every other op answers -ENOENT, and a repeat re-enters here and carries on.
- * Every id the root reaches is released — past len too, so crash residue goes
- * with it — children before their parent, so a surviving parent always still
- * names whatever has not gone yet. The root goes last.
+ * Every element the root reaches is released, past len too so crash residue
+ * goes with it, then each leaf, and the root last.
  */
 static int seq_destroy(uint64_t root)
 {
 	struct sq q;
-	int first_err = 0;
+	bool root_dirty = false;
 	int rc = root_load_raw(root, &q);
 
 	if (rc != 0) {
@@ -1002,54 +802,15 @@ static int seq_destroy(uint64_t root)
 			return rc; /* nothing released; the sequence is intact */
 		}
 	}
-
-	for (uint32_t c = 0; c < q.n; c++) {
-		uint64_t cid = child(c);
-
-		if (cid == 0) {
-			continue;
-		}
-		if (q.depth == 2) {
-			bool all_released = true;
-
-			rc = leaf_load(&q, cid);
-			if (rc == -ENOENT) {
-				continue;
-			}
-			if (rc != 0) {
-				first_err = first_err ? first_err : rc;
-				continue;
-			}
-			for (uint32_t s = 0; s < q.leaf_slots; s++) {
-				uint64_t id = leaf_get(s);
-
-				if (id == 0) {
-					continue;
-				}
-				rc = release(id);
-				if (rc != 0) {
-					first_err = first_err ? first_err : rc;
-					all_released = false;
-				}
-			}
-			if (!all_released) {
-				continue; /* keep the leaf: it names the rest */
-			}
-		}
-		rc = release(cid);
-		if (rc != 0) {
-			first_err = first_err ? first_err : rc;
-		}
+	rc = release_range(root, &q, 0, q.cap, &root_dirty);
+	if (rc == 0) {
+		rc = kv_delete(root);
 	}
-
-	if (first_err != 0) {
-		return first_err; /* still dying; the caller repeats */
-	}
-	rc = kv_delete(root);
 	if (rc == 0) {
 		LOG_DBG("destroyed seq root=%llu", (unsigned long long)root);
 	}
-	return rc;
+	/* Still dying, part-way released: the caller repeats. */
+	return rc == -ENOSPC ? -EIO : rc;
 }
 
 const struct seq_ops seq_array_ops = {
