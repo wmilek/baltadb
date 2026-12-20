@@ -66,12 +66,12 @@ implementations. Two follow-up questions:
     +4.6 % of a 1.78 ms get. That get is derived from the DK's read model
     at persondb's shipped geometry, whose 18-slot walk `l1_bucketlog.md`
     §5.4a measured as 73 % of its flash time.
-  - So the extra read is for hosted ids only, but they become many: new
-    ids land in moved sub-buckets. After a +10 / +25 / +50 / +100 % grow
-    and a refill, 27 / 41 / 53 / 65 % of live ids are hosted on 64 KB
-    blocks: +1.6 / +2.1 / +2.6 / +3.1 % per get on average. A store grown
-    on demand from a quarter of the device, simulated on 4 KB blocks
-    only, ends with 86 % hosted: +4.0 %.
+  - So, without the slot index, the extra read is for hosted ids only, but
+    they become many: new ids land in moved sub-buckets. After a
+    +10 / +25 / +50 / +100 % grow and a refill, 27 / 41 / 53 / 65 % of
+    live ids are hosted on 64 KB blocks: +1.6 / +2.1 / +2.6 / +3.1 % per
+    get on average. A store grown on demand from a quarter of the device,
+    simulated on 4 KB blocks only, ends with 86 % hosted: +4.0 %.
   - With `CONFIG_BLOB_DB_SLOT_INDEX` the cost is much larger. Hosted ids
     get no index cell and walk: about 1.86 ms where a hit takes about
     0.48 ms. If every get at home hits, the mean get goes from 0.48 ms to
@@ -96,7 +96,7 @@ implementations. Two follow-up questions:
     so a reformatted store can shrink again.
   - Shrink first moves every sub-bucket hosted at or beyond the target
     below it. If they do not fit, or a home's table or a host it must
-    empty cannot be read, it stops with `-ENOSPC` or `-EIO`, and the
+    empty cannot be read in full, it stops with `-ENOSPC` or `-EIO`, and the
     store stays valid at its old size. The bit stays either way.
   - A product that may lend LEBs to another volume must format small (an
     initial volume size, §11 phase 0) and grow.
@@ -950,9 +950,12 @@ survive, and import ignores the bucket count.
   and formatting one would drop the only record of where its sub-buckets
   live. Nor does an erase cut as `power_cut.c` cuts it, with one half of
   the block erased: the 48 B header lies in one half. An erase
-  interrupted with bits left at random can. Today `erase_all` erases LEBs
-  outside `compact_commit()` in two places; on a store with the bit only
-  the second remains:
+  interrupted with bits left at random can. Today `erase_all` erases one
+  LEB outside `compact_commit()`: the reformat of home 1, without atomic
+  replace. On a store with the bit that becomes a commit, and the design
+  adds another erase: with a write unit over 4 B, `invalidate_buckets()`
+  erases instead of zeroing in place. Only that one runs outside
+  `compact_commit()`:
   - It reformats home 1 through `bind_root_empty()` and `format_bucket()`:
     an erase, then a write. On a store with the bit it instead commits
     home 1's new image, a `BDBH` header and the empty root, through
@@ -1050,7 +1053,9 @@ runs under the blob_db lock:
    §3.4), holds a DELTA chain that does not resolve (`:2469`), holds
    programmed bytes more than one slot span past the end of its log
    (`compaction_may_drop_tail()`, `:2511–2531`), or has a corrupt header
-   (CS-10). Then check that h's new image fits. It holds
+   (CS-10). A move also refuses an A whose log ends at a foreign slot,
+   whatever its destination: a move copies each id's newest version, which
+   such a log cannot give. Then check that h's new image fits. It holds
    every slot h keeps under the rule of §7.3, plus 2q B if h becomes
    `BDBR`, plus the copies when moving home, and must fit the LEB less
    what the scratch seal needs. Policies skip refused candidates, as the
@@ -1348,17 +1353,21 @@ None of its moves targets a bucket ≥ T − 3 (CS-8).
 1. **Read the tables.** Read all n0 home headers: n0 reads of 48 B,
    81 µs each, about 41 ms for 509 homes. If one is corrupt, stop with
    `-EIO` before moving anything: its table is unknown, and its ids'
-   slots may lie in the LEBs being given back (§7.2). Also read the
-   header of every LEB ≥ T that a table names, at most one read each. If
-   one is corrupt or cannot be read, stop with `-EIO` too: its slots are
-   unknown, and the LEB is being given back. A LEB ≥ T that no table
-   names holds nothing owned, whatever its header, and step 4 erases it.
+   slots may lie in the LEBs being given back (§7.2).
 2. **Evacuate.** Move every sub-bucket hosted in a bucket ≥ T − 3 below
    it, or home, with the moves of §7.4. Destinations are chosen as in the
    stream sweep (§7.5), restricted to buckets below T − 3. Every bucket
    ≥ T − 3 is a source that must shed everything it hosts: its target is
    zero, and it does not share a shortfall with other sources. This
    policy was not simulated.
+   - The counting pass (§7.5) reads every LEB whole before any move. If a
+     LEB ≥ T that a table names cannot be read, or §7.4 step 0 would
+     refuse to compact it (a corrupt header, a log that ends at a foreign
+     slot, a DELTA chain that does not resolve, or programmed bytes more
+     than one slot span past its log), stop with `-EIO` before moving
+     anything: not all of its slots can be listed, and the LEB is being
+     given back. A LEB ≥ T that no table names holds nothing owned,
+     whatever its contents, and step 4 erases it.
    - A sub-bucket with no live slot does not show in its host's contents
      (§7.5). A second pass over the home tables finds every entry still
      ≥ T − 3. Under the lock, after the sweep, each of them is such a
@@ -1471,7 +1480,9 @@ loss mode as a residual risk** (short answer, §9).
 
 - **The contract (`blob_db.h`) is unchanged in what it guarantees.** Ids
   never change, moves are "internal reorganization" (`l1_blob_db.md` §2),
-  and a get reads at most one more header. The mount documentation
+  and a get reads at most two bucket headers, the home's and a host's:
+  one more than today without the slot index; with it, a get that today
+  reads none may read both (§5.5). The mount documentation
   (`blob_db.h:141–143`, and the `-ENOTSUP` retval at `:165–167`) is
   amended like `l1_blob_db.md`: on UBI, a store with the bit mounts with
   any bucket-LEB count from n0 to q·n0; any other change of geometry
@@ -1620,7 +1631,7 @@ it, so ids are not reused (contract §2).
 | Write latency | worst case four LEB rewrites instead of one when move-on-full runs, on the DK's 64 KB NOR: about 3.2 s with atomic replace while UBI's free pool lasts, about 7.6 s once it is empty, or 20 s through the scratch protocol (§7.5) |
 | Mount | unchanged; a doubt scan covers every LEB of the volume |
 | Grow | 2 master rotations once, then 1 counting pass + 1 totals pass + up to 2 sweeps (≈ 2 s of reads each on the DK, plus table reads for foreign homes) + the moves: 128–157 LEB rewrites on the DK's 118-LEB store, about 4–6 min (2–3 min while UBI's free pool keeps up, 11–13 min through the scratch protocol) (§7.6) |
-| Shrink | 1 counting pass for the inflow (≈ 2 s of reads on the DK, §7.5) + a read of each LEB given back and of each destination the cursor reaches (at most about one more pass) + the evacuating moves + three reads of the n0 home headers (about 41 ms each for 509 homes) + one erase per LEB given back, all under the lock |
+| Shrink | 1 counting pass for the inflow (≈ 2 s of reads on the DK, §7.5) + a read of each LEB given back and of each destination the cursor reaches (at most about one more pass) + the evacuating moves + three reads of the n0 home headers (about 41 ms each for 509 homes) + one erase per LEB given back, all under the lock. The counting pass also checks each LEB given back before any move |
 | Compatibility | the incompat bit is one-way: builds without `REDIRECT` refuse the store, even after a shrink back to n0. A build with `REDIRECT` but without `RESIZE` still mounts a grown store (§7.1). The route back is export, format and import (§6.3). Master-log §4.2 forbids clearing a bit except by a format |
 | Residual risk | until phase 4, a UBI revert of a home or a host can lose or serve stale a whole sub-bucket (§7.9) |
 
@@ -1694,8 +1705,9 @@ it, so ids are not reused (contract §2).
   - a `BDBR` home holding no slots, with a flipped bit outside the magic
     (in the header's other fields or the table):
     it reads as corrupt (`-EIO`) and is never formatted;
-  - a shrink with a corrupt home, or with a corrupt or unreadable host
-    beyond the target that a table names, returns `-EIO`, and moves and
+  - a shrink with a corrupt home, or with a host beyond the target that a
+    table names and that cannot be read or compacted (a corrupt header,
+    a log that ends at a foreign slot), returns `-EIO`, and moves and
     erases nothing;
   - a shrink that finds a refused destination skips it and completes;
   - a shrink after an unfinished budgeted rebalance, then a
@@ -1825,7 +1837,7 @@ separate verifier before it was used.
   | CS-7 | `erase_all` and format must cover every LEB; the RAM geometry must be refreshed after a resize | §7.3, §7.6, §7.7 |
   | CS-8 | shrink must verify every table, then erase durably | §7.7 |
   | CS-9 | grow takes an absolute target, after the upgrade | §7.6 |
-  | CS-10 | three header states on a store with the bit; a move refuses a LEB it cannot compact: one that ends foreign, holds an unresolved delta chain, holds programmed bytes past its log, or is corrupt | §7.2, §7.4 |
+  | CS-10 | three header states on a store with the bit; a move refuses a LEB it cannot compact: one that ends foreign, holds an unresolved delta chain, holds programmed bytes past its log, or is corrupt; and a source whose log ends foreign, on every move | §7.2, §7.4 |
   | CS-11 | copies go through `confirm_cursor()` and are read back | §7.4 |
   | CS-12 | the buffer plan of the move | §7.4 |
   | CS-13 | UBI damage and reverts | §7.9 |
@@ -1930,19 +1942,19 @@ blocking error, and changed:
 **Fourth round.** The revised document was checked section by section
 against `RESULTS.md`, `CRASH_RESULTS.md`, the scripts and the code, and
 every finding was put to a second reviewer who tried to refute it. Of 28
-findings, 27 held, in full or in part. The edits were then checked twice
-more in the same way, and the 14 and then 7 points those checks found are
-folded in below. Changes:
+findings, 27 held, in full or in part. The edits were then checked three
+more times in the same way, and the 14, 7 and 4 points those checks found
+are folded in below. Changes:
 
 - **Design.**
-  - Shrink reads every home table, and the header of every host it must
-    empty, before it moves anything, refusing a corrupt one up front. A
-    second pass over the tables moves home what is left: sub-buckets with
-    no live slot, which the sources' contents do not show. The whole call
-    runs under the lock, as grow does, so no write or format runs between
-    its steps. A refused destination is skipped; any other failure stops
-    the call. Like grow, it refreshes the data size and discards an
-    unfinished rebalance.
+  - Shrink reads every home table, and in its counting pass every host it
+    must empty, before it moves anything, refusing one it cannot list in
+    full. A second pass over the tables moves home what is left:
+    sub-buckets with no live slot, which the sources' contents do not
+    show. The whole call runs under the lock, as grow does, so no write or
+    format runs between its steps. A refused destination is skipped; any
+    other failure stops the call. Like grow, it refreshes the data size
+    and discards an unfinished rebalance.
   - An erase interrupted with bits left at random can leave a `BDBR`
     header with a bad CRC. On a store with the bit, `erase_all` therefore
     rewrites home 1 through `compact_commit()` before it invalidates
@@ -1953,7 +1965,8 @@ folded in below. Changes:
   - `master_format()` leaves the bit out, and `master_accept()` learns
     it. A format resets the slot index only once the new n0 is known.
   - A move's step 0 also refuses a LEB with programmed bytes past its
-    log, as compaction does. Count has no error to return, so it skips
+    log, as compaction does, and a source whose log ends at a foreign
+    slot, whatever the destination. Count has no error to return, so it skips
     a slot whose home is corrupt and leaves it to iterate.
   - Move-on-full reads its candidates whole into the sector buffer; a
     walk could not apply latest-wins in the RAM claimed. Neither move
