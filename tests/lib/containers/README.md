@@ -1,6 +1,7 @@
 # L2 containers — test suite
 
-Two ztest suites in `src/main.c`, plus the `logring/` subdir suite.
+Two ztest suites in `src/main.c`, plus the `logring/` and `seq/` subdir
+suites.
 
 ## `map_contract`
 
@@ -72,6 +73,28 @@ increasing ids, pre-reservation, tail rebuild and exact counts across
 unmount/mount, soft-budget eviction and evicted-position detection, cursor
 resume via a portable moniker, a per-log epoch rejecting stale/foreign
 monikers, zero-length/binary records, reset and destroy.
+
+## `seq/`
+
+The sparse indexed array (`doc/impl/l2_seq.md`), in its own build because it
+needs `CONFIG_BLOB_CONTAINER_SEQ_TEST_HOOKS`. Two scenarios: the 256 B default
+payload on UBI, and large payloads on `flash_area` (2016 B payloads, elements
+larger than one slot).
+
+- **`seq`** (`src/main.c`) — the `shape_seq.h` contract at depth 1 and depth
+  2: capacity picking the depth and `-EINVAL` past two levels, sparse
+  set/get in any order, empty slot vs empty element, the `-ENOMEM` probe,
+  `len` across set/del/truncate, `append` to `-EFBIG`, `next` with and without
+  buffers and across mutation, remount, and `destroy` returning
+  `blob_db_count()` to its baseline.
+- **`seq_crash`** (`src/crash.c`) — `seq_test_cut_after` cuts power after N of
+  seq's writes, swept from 0 until the operation completes uncut, over 17
+  mutations (replace, fill, append, append opening a leaf, set past `len`
+  over a gap, del, truncate shrink/to-0/grow, at both depths), a second cut
+  while a mutation finishes an interrupted shrink, and destroy. After each cut
+  and a remount the sequence must be wholly old or wholly new, progress
+  monotonic, a retry and a further mutation must succeed, and destroy must
+  leave exactly the blobs there were before the sequence was created.
 
 ## Running
 

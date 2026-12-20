@@ -52,8 +52,23 @@ config BLOB_CONTAINER_SEQ
 	help
 	  Sequence shape (seq_ops): a fixed-capacity array of slots, each
 	  empty or holding one element blob, addressed by index — slot tables,
-	  arrays of container roots, records read back by position.
-	  NOT YET IMPLEMENTED — skeleton only.
+	  arrays of container roots, records read back by position. One or
+	  two levels of id arrays, chosen at create from the declared
+	  capacity. Every mutation has one commit point and needs no intent
+	  blob. See doc/layers/l2_containers.md §4.1 and doc/impl/l2_seq.md.
+
+if BLOB_CONTAINER_SEQ
+
+config BLOB_CONTAINER_SEQ_TEST_HOOKS
+	bool "Test hooks (power cuts)"
+	help
+	  Exposes seq_test_cut_after, so a test can cut power between any
+	  two of seq's flash writes. Test builds only.
+
+module = BLOB_CONTAINER_SEQ
+module-str = BLOB_CONTAINER_SEQ
+source "subsys/logging/Kconfig.template.log_config"
+endif
 
 config BLOB_CONTAINER_KVLIST
 	bool "kvlist — O(n) map container"

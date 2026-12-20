@@ -42,7 +42,7 @@ extern "C" {
  * Single-threaded, like everything below it (blob_db v1): the caller
  * serializes all calls. See doc/layers/l2_containers.md §3 and §4.1.
  *
- * SKELETON — the contract is specified; no provider is implemented yet.
+ * Provider: seq_array_ops (include/app/lib/containers/seq.h).
  */
 
 /**

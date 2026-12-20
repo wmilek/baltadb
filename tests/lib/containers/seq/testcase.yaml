@@ -1,0 +1,14 @@
+common:
+  tags: [storage, blob_db, containers, seq]
+  platform_allow: native_sim
+tests:
+  # 256 B payloads: 29 slots in one level, 29 x 32 in two.
+  lib.containers.seq: {}
+  # 2016 B payloads and segmented objects: elements larger than a slot, and
+  # leaves of 252 slots.
+  # On flash_area: UBI's smaller LEB cannot hold 2016 B payloads (see
+  # tests/lib/blob_db/testcase.yaml).
+  lib.containers.seq.large_payloads:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_LARGE_PAYLOADS=y

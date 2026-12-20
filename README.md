@@ -122,7 +122,8 @@ bottom-up. Modules marked *skeleton* are build-wired and Kconfig-gated
 | L1 | RAM slot index (id → newest slot) | `BLOB_DB_SLOT_INDEX` | implemented (opt-in, `default n`) | `tests/lib/blob_db` (`.slot_index*`), `tests/lib/{containers,kvdb,blobfs}` (`.slot_index`), every answer cross-checked against the walk |
 | L1½ | `rootreg` | `BLOB_ROOTREG` | implemented | `tests/lib/rootreg` |
 | L2 | `kvhash` (Map, O(1)) | `BLOB_CONTAINER_KVHASH` | implemented | via `tests/lib/kvdb` |
-| L2 | `kvlist` · `kvtree` · `seq` | `BLOB_CONTAINER_*` | skeleton | — |
+| L2 | `seq` (Sequence, sparse indexed array) | `BLOB_CONTAINER_SEQ` | implemented | `tests/lib/containers/seq` (with crash injection) |
+| L2 | `kvlist` · `kvtree` | `BLOB_CONTAINER_*` | skeleton | — |
 | L2 | shared intent helper | `BLOB_CONTAINERS_INTENT` | skeleton | — |
 | L3 | `kvdb` | `BLOBDB_KVDB` | implemented (kvhash backend) | `tests/lib/kvdb` |
 | L3 | `blobfs` | `BLOBDB_BLOBFS` | implemented (directories; rename within one) | `tests/lib/blobfs` |
@@ -416,11 +417,11 @@ are published together by the Documentation workflow.
 lib/
   blob_db/            L1  stable-id blob store (+ flash_area / UBI backends)
   rootreg/            L1½ root registry (owner of id = 1)
-  containers/         L2  kvhash (+ seq / kvlist / kvtree / intent skeletons)
+  containers/         L2  kvhash · seq (+ kvlist / kvtree / intent skeletons)
   kvdb/  blobfs/      L3  access interfaces (blobfs + its Zephyr VFS driver)
 include/app/lib/      public headers — blob_db.h · rootreg.h · kvdb.h · blobfs.h
                       · blobfs_fs.h
-                      · containers/{shape_map,shape_seq,kvhash}.h
+                      · containers/{shape_map,shape_seq,kvhash,seq}.h
 samples/              API samples — smallest complete program per API (kvhash)
 app/                  blob_db demo application
 app_perf*/            benchmarks (+ hardware reference RESULTS.md)

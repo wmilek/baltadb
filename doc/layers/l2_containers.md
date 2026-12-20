@@ -141,8 +141,8 @@ the planned interfaces:
 > undefined". A replacement map therefore goes at a fresh `alloc_id`, never
 > back on the old root.
 
-> Specified, not yet implemented (`include/app/lib/containers/shape_seq.h`):
-> the Sequence shape mirrors the Map shape's conventions — `create(root,
+> The Sequence shape (`include/app/lib/containers/shape_seq.h`, implemented
+> by `seq`, §4.1) mirrors the Map shape's conventions — `create(root,
 > seq_config)` with a binding `max_elems`, `stat`, `get` with the same
 > `-ENOMEM` probe, `destroy` under §2.4 — over a **sparse array of slots**
 > instead of keys. A slot is empty or holds one element, an opaque byte string
@@ -193,10 +193,11 @@ A fixed-capacity array of slots addressed by index. Each slot is empty or
 holds one element, stored as its own blob. The capacity is the caller's
 `seq_config.max_elems`, fixed at create; `stat` reports what was built.
 
-**Limits.** About 900 slots at the 256 B default payload and about 62 000 at
-2016 B (the `BLOB_DB_LARGE_PAYLOADS` default); a larger `max_elems` fails the
-create with `-EINVAL`. An element can be as large as one blob_db payload
-(`seq_info.elem_bytes_limit`).
+**Limits.** 928 slots at the 256 B default payload and 62 748 at 2016 B (the
+`BLOB_DB_LARGE_PAYLOADS` default); a larger `max_elems` fails the create with
+`-EINVAL`. An element can be as large as one blob_db object
+(`seq_info.elem_bytes_limit`): one payload, or `BLOB_DB_MAX_OBJECT_LEN` with
+large payloads on.
 
 **Cost** (worst case, flash operations):
 
@@ -205,9 +206,11 @@ create with `-EINVAL`. An element can be as large as one blob_db payload
 | `get` | 3 | 0 |
 | `len`, `stat` | 1 | 0 |
 | `set` replacing an element | 3 | **1** |
-| `set` filling an empty slot, `append` | 3 | 3 |
-| `del` | 3 | 2 |
+| `set` filling an empty slot below `len` | 2 | 2 |
+| `set` at or past `len`, `append` | 2, +1 per id array between `len` and the index | 3; 4 when the slot's id array is new |
+| `del` | 2 | 2 |
 | `truncate` (shrinking) | 1 per id array in range | 2, plus 1 per element released and per id array touched |
+| `truncate` (growing) | 1 per id array in range | 1 |
 | `next` | 1 per id array scanned, 1 per occupied slot checked, +1 for the element if asked | 0 |
 
 Replacing an element — the common operation on a slot table — rewrites that
