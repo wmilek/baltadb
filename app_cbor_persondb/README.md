@@ -121,6 +121,16 @@ crash at all, by two ordinary calls. If a record has indexed attributes, "insert
 or replace" means read the old one and diff it. Costs a get; see `RESULTS.md` §4
 for what that is worth (10 % of the write path).
 
+**Delete an index entry only for the record it names.** A record that lists a
+card is not proof that its person holds it: after a power cut leaves the card
+listed and unindexed, someone else can be given it, and the first record still
+lists it. Rows 2–4 therefore read the entry before deleting it and leave one
+naming somebody else alone. This app used to delete on the record's word, so
+editing one person could kill another person's working card. For the same reason
+a put or an assign that lists a card someone else holds is refused with
+`-EEXIST` before its first write; taking it over would need a third write, and
+no order of the three is both fail-safe and repairable.
+
 **Fail-safe is not the same property as repairable.** Ordering buys you the
 first: every crash point denies. It does not buy the second, and the two get
 conflated. `persondb_card_assign()` used to return early when the record already

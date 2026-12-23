@@ -193,10 +193,16 @@ int persondb_prepare(int *steps);
  * loses its index entry, because leaving it would let it keep resolving to a
  * person who no longer lists it — a grant on a withdrawn credential.
  *
- * Costs one extra map get, paid on inserts too. Idempotent, and repairable:
- * redoing an interrupted call finishes it.
+ * It does not take a card over: one that currently resolves to a different
+ * person is refused, as persondb_card_assign() refuses it. Revoke it from its
+ * holder first.
+ *
+ * Costs one extra map get, and one more per card listed, paid on inserts too.
+ * Idempotent, and repairable: redoing an interrupted call finishes it.
  *
  * @retval 0       stored
+ * @retval -EEXIST a card @p p lists is held by a different person — rejected
+ *                 before the first write
  * @retval -EINVAL a card id is empty or longer than PERSONDB_CARD_LEN, or a
  *                 count exceeds its cap — rejected before the first write
  * @retval -ENOSPC a kvhash bucket overflowed (K2) — counted in the stat block
@@ -210,17 +216,23 @@ int persondb_person_put(struct persondb *db, const struct persondb_person *p);
 int persondb_person_get(struct persondb *db, uint32_t id,
 			struct persondb_person *out);
 
-/** Remove a person and every credential pointing at it. */
+/**
+ * @brief Remove a person and every credential pointing at it.
+ *
+ * A card the record lists but that resolves to someone else is theirs, and
+ * keeps working (see persondb_card_revoke_from()).
+ *
+ * @retval -ENOENT no such person
+ */
 int persondb_person_delete(struct persondb *db, uint32_t id);
 
 /**
  * @brief Enroll a new person — insert only, never replace.
  *
- * persondb_person_put() replaces whatever is stored under the id and indexes
- * every card it lists, whoever holds it now. That is right for a caller
- * rewriting a record it owns and wrong for one creating a person: it would
- * overwrite a stranger, or take a card from its current holder while their
- * record still lists it. This refuses both before the first write.
+ * persondb_person_put() replaces whatever is stored under the id. That is
+ * right for a caller rewriting a record it owns and wrong for one creating a
+ * person: it would overwrite a stranger. This refuses a taken id, and like the
+ * put a held card, before the first write.
  *
  * @retval 0       stored
  * @retval -EEXIST the id is taken, or one of @p p's cards is held
@@ -289,15 +301,26 @@ int persondb_card_assign(struct persondb *db, uint32_t person_id,
 			 const char *card);
 
 /**
- * @brief Revoke a card from a named person.
+ * @brief Revoke a card from a named person, and from nobody else.
  *
  * Deletes the index entry first and rewrites the person second — the mirror
  * of assignment, and fail-safe for the same reason: after the first write the
  * card already resolves to nothing.
  *
+ * The index entry is deleted only if it names @p person_id. A card held by
+ * someone else keeps working for them, whatever this returns; if
+ * @p person_id's record lists it all the same — left by a power cut inside an
+ * assignment or a revocation, and a later assignment to someone else — that
+ * listing is removed.
+ *
  * Prefer this form wherever the caller knows the person. Because it does not
  * need the index to find the record, redoing an interrupted call converges;
  * the card-only form below cannot.
+ *
+ * @retval 0       @p person_id does not hold the card: any more, or because
+ *                 they never did
+ * @retval -ENOENT no such person
+ * @retval -EINVAL empty card id, or longer than PERSONDB_CARD_LEN
  */
 int persondb_card_revoke_from(struct persondb *db, uint32_t person_id,
 			      const char *card);

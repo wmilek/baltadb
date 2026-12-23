@@ -2,17 +2,22 @@
  * Copyright (c) 2026
  * SPDX-License-Identifier: Apache-2.0
  *
- * ztest suite for app_cbor_persondb's superblock: what persondb_open() does
- * with a store written by an older or a newer build (DESIGN.md §12.3), and
- * what persondb_destroy() removes — this store, nothing else (§12.4).
+ * Two ztest suites for app_cbor_persondb, each test starting from a fresh
+ * store.
  *
- * Each test starts from a fresh store, rewrites its superblock the way another
- * build would have left it, and reopens. The rule under test is that a store
- * is either opened with every table handled by its class, or refused with the
- * store left exactly as it was found.
+ * persondb_superblock: what persondb_open() does with a store written by an
+ * older or a newer build (DESIGN.md §12.3), and what persondb_destroy()
+ * removes — this store, nothing else (§12.4). Each test rewrites the
+ * superblock the way another build would have left it, and reopens. The rule
+ * under test is that a store is either opened with every table handled by its
+ * class, or refused with the store left exactly as it was found.
+ *
+ * persondb_cards: a card resolves to the person holding it until that person
+ * gives it up, whatever is done to anyone else (DESIGN.md F5).
  */
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <zephyr/ztest.h>
@@ -138,15 +143,18 @@ static bool map_alive(uint64_t root)
 	return kvhash_map_ops.get(root, "k", 1, NULL, 0, NULL) == -ENOMEM;
 }
 
+/* A person with a card of their own: "0000000000000A" for 100001, "...0B" for
+ * 100002, and so on. persondb_person_put() refuses a card someone else holds. */
 static void put_person(uint32_t id)
 {
 	struct persondb_person p = {
 		.id = id, .name = "Test Person", .dept = "QA", .title = "Probe",
 		.valid_from = 0, .valid_until = UINT32_MAX,
 		.n_perms = 1, .perm = { "door.test" },
-		.n_cards = 1, .card = { "0000000000000A" },
+		.n_cards = 1,
 	};
 
+	snprintf(p.card[0], sizeof(p.card[0]), "%014X", id - 100001u + 0xAu);
 	zassert_ok(persondb_person_put(db, &p));
 }
 
@@ -560,4 +568,214 @@ ZTEST(persondb_superblock, test_full_directory_fits_the_buffer)
 	zassert_ok(superblock_cbor_decode(buf, len, &back));
 	zassert_equal(back.n_tables, SB_TABLES_MAX);
 	zassert_equal(back.table[SB_TABLES_MAX - 1].root, UINT64_MAX);
+}
+
+/* -- cards: the record and the index ------------------------------------ */
+
+ZTEST_SUITE(persondb_cards, NULL, NULL, before, after, NULL);
+
+#define ANNA   100001u
+#define BORYS  100002u
+#define NOBODY 100099u
+
+#define CARD_X "000000000000A1"
+#define CARD_Y "000000000000B2"
+
+/* persondb_person_put() of @p id holding @p card, or no card if NULL. */
+static int put_holding(uint32_t id, const char *card)
+{
+	struct persondb_person p = {
+		.id = id, .name = "Test Person", .dept = "QA", .title = "Probe",
+		.valid_from = 0, .valid_until = UINT32_MAX,
+		.n_perms = 1, .perm = { "door.test" },
+	};
+
+	if (card != NULL) {
+		strcpy(p.card[0], card);
+		p.n_cards = 1;
+	}
+	return persondb_person_put(db, &p);
+}
+
+static bool lists(uint32_t id, const char *card)
+{
+	struct persondb_person p;
+
+	zassert_ok(persondb_person_get(db, id, &p));
+	for (uint8_t i = 0; i < p.n_cards; i++) {
+		if (strcmp(p.card[i], card) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* @p id lists @p card, the index agrees, and the door opens. */
+static void expect_holds(uint32_t id, const char *card)
+{
+	enum persondb_decision d;
+	struct persondb_person who;
+	uint32_t owner = 0;
+
+	zassert_true(lists(id, card), "%u does not list %s", id, card);
+	zassert_ok(persondb_card_owner(db, card, &owner),
+		   "%u lists %s, which does not resolve", id, card);
+	zassert_equal(owner, id, "%s resolves to %u, not %u", card, owner, id);
+	zassert_ok(persondb_check(db, card, "door.test", 1, &d, &who));
+	zassert_equal(d, PERSONDB_GRANTED);
+	zassert_equal(who.id, id);
+}
+
+static void expect_unknown(const char *card)
+{
+	uint32_t owner;
+
+	zassert_equal(persondb_card_owner(db, card, &owner), -ENOENT);
+}
+
+/* What a power cut between the two writes of an assignment, or of a
+ * revocation, leaves behind: the record lists the card, the index does not. */
+static void lose_index_entry(const char *card)
+{
+	zassert_ok(kvhash_map_ops.del(table_root(SB_TABLE_CRED), card,
+				      strlen(card)));
+}
+
+/* Anna's record lists X while the index gives it to Borys. No single call
+ * leaves this; a cut-short call on Anna's card and then an ordinary
+ * assignment do, because nothing about X says Anna still lists it. */
+static void make_stale_listing(void)
+{
+	zassert_ok(put_holding(ANNA, CARD_X));
+	zassert_ok(put_holding(BORYS, NULL));
+	lose_index_entry(CARD_X);
+	zassert_ok(persondb_card_assign(db, BORYS, CARD_X));
+
+	zassert_true(lists(ANNA, CARD_X));
+	expect_holds(BORYS, CARD_X);
+}
+
+/* The sequence put(A,[X]), put(B,[X]), put(A,[]), which used to leave B
+ * listing a card that resolved to nothing. */
+ZTEST(persondb_cards, test_put_refuses_a_card_someone_else_holds)
+{
+	struct persondb_person p;
+
+	zassert_ok(put_holding(ANNA, CARD_X));
+	zassert_equal(put_holding(BORYS, CARD_X), -EEXIST);
+
+	/* Refused before the first write: no Borys, and Anna untouched. */
+	zassert_equal(persondb_person_get(db, BORYS, &p), -ENOENT);
+	expect_holds(ANNA, CARD_X);
+
+	/* Anna gives the card up; now Borys can have it, and keeps it when
+	 * Anna's record is written again. */
+	zassert_ok(put_holding(ANNA, NULL));
+	expect_unknown(CARD_X);
+	zassert_ok(put_holding(BORYS, CARD_X));
+	zassert_ok(put_holding(ANNA, NULL));
+	expect_holds(BORYS, CARD_X);
+}
+
+/* Listing a card already is no claim to it once someone else holds it. */
+ZTEST(persondb_cards, test_put_refuses_a_stale_listing)
+{
+	make_stale_listing();
+	zassert_equal(put_holding(ANNA, CARD_X), -EEXIST);
+	expect_holds(BORYS, CARD_X);
+}
+
+/* A refused replace must not have dropped the old version's cards first. */
+ZTEST(persondb_cards, test_refused_put_keeps_the_stored_version)
+{
+	zassert_ok(put_holding(ANNA, CARD_X));
+	zassert_ok(put_holding(BORYS, CARD_Y));
+
+	zassert_equal(put_holding(BORYS, CARD_X), -EEXIST);
+
+	expect_holds(ANNA, CARD_X);
+	expect_holds(BORYS, CARD_Y);
+	zassert_false(lists(BORYS, CARD_X));
+}
+
+/* Record written, power lost, index not: the redo finishes it. */
+ZTEST(persondb_cards, test_put_finishes_a_cut_short_put)
+{
+	zassert_ok(put_holding(ANNA, CARD_X));
+	lose_index_entry(CARD_X);
+
+	zassert_ok(put_holding(ANNA, CARD_X));
+	expect_holds(ANNA, CARD_X);
+}
+
+ZTEST(persondb_cards, test_revoke_from_the_wrong_person_changes_nothing)
+{
+	zassert_ok(put_holding(ANNA, CARD_X));
+	zassert_ok(put_holding(BORYS, CARD_Y));
+
+	zassert_equal(persondb_card_revoke_from(db, NOBODY, CARD_X), -ENOENT);
+	expect_holds(ANNA, CARD_X);
+
+	zassert_ok(persondb_card_revoke_from(db, BORYS, CARD_X));
+	expect_holds(ANNA, CARD_X);
+	expect_holds(BORYS, CARD_Y);
+
+	/* The holder's own revoke still works, and may be repeated. */
+	zassert_ok(persondb_card_revoke_from(db, ANNA, CARD_X));
+	expect_unknown(CARD_X);
+	zassert_false(lists(ANNA, CARD_X));
+	zassert_ok(persondb_card_revoke_from(db, ANNA, CARD_X));
+}
+
+/* Index entry deleted, power lost, record not rewritten: the redo converges. */
+ZTEST(persondb_cards, test_revoke_from_finishes_a_cut_short_revoke)
+{
+	zassert_ok(put_holding(ANNA, CARD_X));
+	lose_index_entry(CARD_X);
+
+	zassert_ok(persondb_card_revoke_from(db, ANNA, CARD_X));
+	zassert_false(lists(ANNA, CARD_X));
+	expect_unknown(CARD_X);
+}
+
+/* Each way of taking a card off a record leaves an entry naming someone else
+ * alone. Three tests, because each one uses the stale listing up. */
+ZTEST(persondb_cards, test_put_spares_a_card_now_held_by_another)
+{
+	make_stale_listing();
+	zassert_ok(put_holding(ANNA, NULL));
+	zassert_false(lists(ANNA, CARD_X));
+	expect_holds(BORYS, CARD_X);
+}
+
+ZTEST(persondb_cards, test_revoke_from_spares_a_card_now_held_by_another)
+{
+	make_stale_listing();
+	zassert_ok(persondb_card_revoke_from(db, ANNA, CARD_X));
+	zassert_false(lists(ANNA, CARD_X));
+	expect_holds(BORYS, CARD_X);
+}
+
+ZTEST(persondb_cards, test_delete_spares_a_card_now_held_by_another)
+{
+	struct persondb_person p;
+
+	make_stale_listing();
+	zassert_ok(persondb_person_delete(db, ANNA));
+	zassert_equal(persondb_person_get(db, ANNA, &p), -ENOENT);
+	expect_holds(BORYS, CARD_X);
+}
+
+/* Insert-only enrollment refuses a held card too, and writes nothing. */
+ZTEST(persondb_cards, test_add_refuses_a_held_card)
+{
+	struct persondb_person p = {
+		.id = BORYS, .name = "Test Person", .valid_until = UINT32_MAX,
+		.n_cards = 1, .card = { CARD_X },
+	};
+
+	zassert_ok(put_holding(ANNA, CARD_X));
+	zassert_equal(persondb_person_add(db, &p), -EEXIST);
+	zassert_equal(persondb_person_get(db, BORYS, &p), -ENOENT);
+	expect_holds(ANNA, CARD_X);
 }

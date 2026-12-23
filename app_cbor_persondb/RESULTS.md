@@ -202,6 +202,12 @@ cost of the fix rather than noise:
   the fix a replace left them resolving to a person who no longer listed them —
   a grant on a withdrawn credential. **10 % on the write path is what that
   correctness costs**, and the read path is untouched.
+- **`put` has since gone from 4.3 to 6.6 store operations**, after every `put`
+  figure in this file. It now looks up each card it lists and refuses one that
+  someone else holds. Same host, both builds, 8 000 persons on the two-level
+  `kvhash`, two runs each: 436 → 453 and 416 → 430 µs/op (+3–4 %), bytes read
+  +19–20 %, bytes written and erases identical. The first-run fill took
+  1 691 → 1 842 ms (+9 %, one run each). `check` is untouched.
 - **Flash operations per `check` read 274 here against 261 in earlier runs.**
   Not a regression and not the fix: per §3b, per-operation flash cost tracks how
   much superseded data sits in the sectors being walked — write history and
@@ -860,9 +866,12 @@ cost depends on the target bucket's fill state, which is not observable
 now performs one additional map get, to find which cards the stored version
 listed so a replace can unindex the ones it drops (`README.md` practice 5). On
 `native_sim` that measured +10 % (§4); on the DK a map get is ~7 ms, so expect
-`person_put` nearer **91 ms** and `card_assign` unchanged. The read side is
-untouched. A board re-run would settle it; the numbers above are marked rather
-than adjusted, because an estimate in a measured table is how §5a went wrong.
+`person_put` nearer **91 ms** and `card_assign` unchanged. It has since gained
+one more map get per card listed, to refuse a card someone else holds (§4): at
+the ~2.3 cards per person this benchmark samples, expect another ~16 ms. The
+read side is untouched. A board re-run would settle it; the numbers above are
+marked rather than adjusted, because an estimate in a measured table is how §5a
+went wrong.
 
 ### Not measured
 
@@ -1420,12 +1429,14 @@ learn that a card does not exist, 300× — but in absolute terms a miss is now
 *cheaper* than a hit (7.165 ms against 14.605 ms), because it stops after one
 lookup instead of two. The pre-merge framing had it the other way round.
 
-**Writes cost about four store operations, not three.** A person plus its ~2.49
-credentials is one read-old, one record write and one index write per card. The
-read-old is what makes a replace unindex the cards it drops; without it, a
-dropped card kept granting access (`README.md` practice 5). That is the price of
-the secondary index that makes R-D possible at all, plus the price of keeping it
-truthful, and both are paid on every enrollment.
+**Writes cost about seven store operations, not three.** A person plus its ~2.49
+credentials is one read-old, one record write, and one index lookup and one
+index write per card. The read-old is what makes a replace unindex the cards it
+drops; without it, a dropped card kept granting access. The lookups are what
+refuses a card someone else holds; without them, a put took it over and left its
+holder listing a card that no longer worked (`README.md` practice 5). That is
+the price of the secondary index that makes R-D possible at all, plus the price
+of keeping it truthful, and both are paid on every enrollment.
 
 ## 7. Cross-reboot persistence
 

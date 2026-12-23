@@ -163,6 +163,36 @@ static int cred_put(struct persondb *db, const char *card, uint32_t person_id)
 	return map_set(db, db->cred_root, card, buf, len);
 }
 
+/*
+ * Delete a card's index entry on behalf of @p person_id: only if it names
+ * them. An entry that is missing, or names someone else, is left as it is and
+ * is not an error.
+ *
+ * A record listing a card is not proof that its person holds it. A power cut
+ * between the two writes of an assignment or a revocation leaves the card
+ * listed and unindexed; the card can then be assigned to someone else, and
+ * nothing about it says that the first record still lists it. (A build whose
+ * persondb_person_put() did not refuse a held card left the same state with no
+ * power cut.) Such a listing grants nothing, but deleting the entry on its
+ * word would take a working card from the person who does hold it.
+ *
+ * So every deletion from the index goes through here, and a stale listing goes
+ * away the next time its record is rewritten without the card.
+ */
+static int cred_del(struct persondb *db, const char *card, uint32_t person_id)
+{
+	uint32_t owner;
+	int rc = persondb_card_owner(db, card, &owner);
+
+	if (rc == -ENOENT || (rc == 0 && owner != person_id)) {
+		return 0;
+	}
+	if (rc != 0) {
+		return rc;
+	}
+	return map_del(db, db->cred_root, card);
+}
+
 /* Encode a person and write it to the people map. One map set, so one atomic
  * write: a crash either leaves the previous record or this one, never a blend. */
 static int person_store(struct persondb *db, const struct persondb_person *p)
@@ -813,6 +843,7 @@ int persondb_prepare(int *steps)
 int persondb_person_put(struct persondb *db, const struct persondb_person *p)
 {
 	struct persondb_person old;
+	uint32_t owner;
 	bool replacing;
 	int rc;
 
@@ -822,6 +853,27 @@ int persondb_person_put(struct persondb *db, const struct persondb_person *p)
 	for (uint8_t i = 0; i < p->n_cards; i++) {
 		rc = card_valid(p->card[i]);
 		if (rc != 0) {
+			return rc;
+		}
+	}
+
+	/*
+	 * A card someone else holds is refused, as persondb_card_assign()
+	 * refuses it, and for all of them before the first write. Indexing it
+	 * here would leave its previous holder listing a card that no longer
+	 * resolves to them.
+	 *
+	 * Taking it off the previous holder's record as well would not be a
+	 * way out: that is a third write, and a power cut before it leaves a
+	 * listing that a redo cannot find, because by then the index no longer
+	 * names the previous holder.
+	 */
+	for (uint8_t i = 0; i < p->n_cards; i++) {
+		rc = persondb_card_owner(db, p->card[i], &owner);
+		if (rc == 0 && owner != p->id) {
+			return -EEXIST;
+		}
+		if (rc != 0 && rc != -ENOENT) {
 			return rc;
 		}
 	}
@@ -839,8 +891,9 @@ int persondb_person_put(struct persondb *db, const struct persondb_person *p)
 	 * denies, in both directions.
 	 *
 	 * The cost is one extra map get per put, paid on inserts too, where it
-	 * only ever answers -ENOENT. That is the price of the operation meaning
-	 * what its name says; a caller that knows it is inserting still pays it.
+	 * only ever answers -ENOENT, plus one per card listed for the check
+	 * above. That is the price of the operation meaning what its name says;
+	 * a caller that knows it is inserting still pays it.
 	 */
 	rc = persondb_person_get(db, p->id, &old);
 	if (rc != 0 && rc != -ENOENT) {
@@ -853,8 +906,8 @@ int persondb_person_put(struct persondb *db, const struct persondb_person *p)
 			if (person_lists_card(p, old.card[i])) {
 				continue;
 			}
-			rc = map_del(db, db->cred_root, old.card[i]);
-			if (rc != 0 && rc != -ENOENT) {
+			rc = cred_del(db, old.card[i], p->id);
+			if (rc != 0) {
 				return rc;
 			}
 		}
@@ -905,8 +958,8 @@ int persondb_person_delete(struct persondb *db, uint32_t id)
 	/* Credentials first (F5): after each delete the card already resolves
 	 * to nothing, so every crash point in this loop denies. */
 	for (uint8_t i = 0; i < p.n_cards; i++) {
-		rc = map_del(db, db->cred_root, p.card[i]);
-		if (rc != 0 && rc != -ENOENT) {
+		rc = cred_del(db, p.card[i], id);
+		if (rc != 0) {
 			return rc;
 		}
 	}
@@ -920,7 +973,6 @@ int persondb_person_delete(struct persondb *db, uint32_t id)
 int persondb_person_add(struct persondb *db, const struct persondb_person *p)
 {
 	struct persondb_person existing;
-	uint32_t owner;
 	int rc;
 
 	if (p->name[0] == '\0' || p->valid_until <= p->valid_from) {
@@ -943,17 +995,11 @@ int persondb_person_add(struct persondb *db, const struct persondb_person *p)
 				return -EINVAL;
 			}
 		}
-		rc = persondb_card_owner(db, p->card[i], &owner);
-		if (rc == 0) {
-			return -EEXIST;
-		}
-		if (rc != -ENOENT) {
-			return rc;
-		}
 	}
 
 	/* Checked, then written: the caller serializes every call (see the
-	 * header), so nothing can take the id or a card in between. */
+	 * header), so nothing can take the id in between. A card someone holds
+	 * is refused by the put itself, before its first write. */
 	return persondb_person_put(db, p);
 }
 
@@ -1019,9 +1065,9 @@ int persondb_card_assign(struct persondb *db, uint32_t person_id,
 	/*
 	 * A card is a physical object: it is in one person's hand or nobody's.
 	 * Without this check, assigning a card that is already live silently
-	 * leaves its previous holder still listing it — and deleting *that*
-	 * person then walks their record and revokes the new holder's working
-	 * credential. Fail-closed, but a lockout with no visible cause.
+	 * takes it from its previous holder, whose record still lists it: a
+	 * lockout with no visible cause. persondb_person_put() refuses the same
+	 * way.
 	 */
 	rc = persondb_card_owner(db, card, &owner);
 	if (rc == 0 && owner != person_id) {
@@ -1081,15 +1127,21 @@ int persondb_card_revoke_from(struct persondb *db, uint32_t person_id,
 	}
 
 	/* Index first, person second — the mirror of assignment, fail-safe for
-	 * the same reason: after this write the card resolves to nothing. */
-	rc = map_del(db, db->cred_root, card);
-	if (rc != 0 && rc != -ENOENT) {
+	 * the same reason: after this write the card resolves to nothing.
+	 *
+	 * Only an entry naming this person is deleted. The caller may be wrong
+	 * about who holds the card, and then this call must not be what kills
+	 * it in the hands of the person who does. */
+	rc = cred_del(db, card, person_id);
+	if (rc != 0) {
 		return rc;
 	}
 
-	/* -ENOENT above is tolerated rather than reported, which is what makes
-	 * a redo converge: the caller named the person, so the second write can
-	 * still be completed whether or not the first one already landed. */
+	/* An entry that was not there, or names someone else, is tolerated
+	 * above rather than reported, which is what makes a redo converge: the
+	 * caller named the person, so the second write can still be completed
+	 * whether or not the first one already landed — and even if the card
+	 * has been given to someone else since. */
 	rc = persondb_person_get(db, person_id, &p);
 	if (rc != 0) {
 		return rc;
