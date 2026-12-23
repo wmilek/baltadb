@@ -650,3 +650,53 @@ ZTEST(blob_db_power_cut_master, test_cut_inside_a_rotation)
 {
 	mc_sweep(true);
 }
+
+/* Two cuts: the first tears a slot inside its id, whose missing bytes then
+ * read 0xff, the second a master record, so that mount has to raise the id
+ * ceiling from the slots it finds. The torn slot's id is none it may count:
+ * it is near 2^64, and the store would be out of ids. */
+ZTEST(blob_db_power_cut_master, test_torn_slot_does_not_raise_the_ids)
+{
+	mc_build(false);
+
+	for (uint32_t k = 5; k < 12; k++) {
+		struct blob_db_inspect_info in;
+		uint64_t id, last;
+
+		flash_restore();
+		zassert_ok(blob_db_mount());
+		/* An AEAD store writes its nonce ceiling before the first
+		 * append of a session: not the write to tear. */
+		val_bind(mc.bound, "bound", 1);
+		/* A bucket that has its header, so the slot is what is cut. */
+		zassert_ok(blob_db_inspect_info_get(&in));
+		do {
+			id = blob_db_alloc_id();
+			zassert_not_equal(id, 0);
+		} while (id % in.n_buckets != mc.bound % in.n_buckets);
+		pwr_reset();
+		arm_write(k, 0);
+		zassert_true(blob_db_update(id, "torn", 4) < 0 && pwr.cut);
+		zassert_ok(blob_db_unmount());
+		pwr_reset();
+		zassert_ok(blob_db_mount());
+
+		last = blob_db_alloc_id();
+		pwr_reset();
+		arm_write(10, 0);
+		while ((id = blob_db_alloc_id()) != 0) {
+			last = id;
+		}
+		zassert_true(pwr.cut);
+		zassert_ok(blob_db_unmount());
+		pwr_reset();
+		zassert_ok(blob_db_mount());
+
+		zassert_ok(blob_db_inspect_info_get(&in));
+		zassert_true(in.next_id > last && in.next_id < last + 1000,
+			     "%u bytes of a slot: next id %llu after %llu", k,
+			     (unsigned long long)in.next_id,
+			     (unsigned long long)last);
+		zassert_ok(blob_db_unmount());
+	}
+}

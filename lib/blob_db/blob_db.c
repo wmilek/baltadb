@@ -117,6 +117,8 @@ struct bucket_scan {
 static int read_bucket_hdr(uint16_t bid, bool mac, bool *valid);
 static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 			   struct bucket_scan *out);
+static int slot_crc_ok_on_flash(uint16_t bid, off_t off,
+				const struct slot_head *sh, bool *ok);
 static int slot_verify(uint16_t bid, const struct bucket_scan *sc, void *dst);
 static int find_live_slot(uint16_t bid, uint64_t id, struct bucket_scan *sc,
 			  void *dst);
@@ -1025,6 +1027,32 @@ static bool compacted_nonce(const uint8_t *cbase, off_t off, uint8_t *nonce)
 
 /* Bucket scan ----------------------------------------------------------- */
 
+/* Whether the id in the head of the slot at @p off of bucket @p bid can be
+ * believed: the slot verifies, and in a protected store is authentic. The
+ * unwritten bytes of an id a power cut tore read 0xff, so believing one that
+ * does not verify takes the id counter to the end of its range. Only a slot
+ * that would raise the counter past the master's is asked, which takes a lost
+ * record or a torn slot, so mount seldom pays for the read. Stages the slot in
+ * g_bbuf. */
+static int scan_slot_ok(uint16_t bid, off_t off,
+			const struct blob_db_slot_hdr *hdr, uint64_t id, bool *ok)
+{
+	const struct bucket_scan sc = {
+		.target_off = off,
+		.target = { .hdr = *hdr, .id = id },
+	};
+
+	*ok = false;
+	if (BLOB_DB_SLOT_FLAGS_UNKNOWN(hdr->flags)) {
+		return slot_crc_ok_on_flash(bid, off, &sc.target, ok);
+	}
+
+	const int rc = slot_verify(bid, &sc, g_bbuf);
+
+	*ok = rc == 0;
+	return (rc == -EBADMSG || rc == -EACCES) ? 0 : rc;
+}
+
 static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
 {
 	const off_t base = peb_offset(BLOB_DB_FIRST_BUCKET + bid);
@@ -1098,7 +1126,15 @@ static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
 		/* All ids (live or tombstoned) count toward the high-water mark:
 		 * a tombstoned id was once assigned and must not be re-issued. */
 		if (id > *max_id_inout) {
-			*max_id_inout = id;
+			bool ok;
+
+			rc = scan_slot_ok(bid, cursor, &shdr, id, &ok);
+			if (rc < 0) {
+				return rc;
+			}
+			if (ok) {
+				*max_id_inout = id;
+			}
 		}
 
 		blob_db_sidx_note(bid, id, (uint32_t)cursor, (uint32_t)slot_sz,
