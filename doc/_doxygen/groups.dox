@@ -2,7 +2,7 @@
  * @defgroup lib BaltaDB
  * @{
  *
- * @brief The BaltaDB storage stack: L1 blob_db, L1½ rootreg, L2 container
+ * @brief The BaltaDB embedded database: L1 blob_db, L1½ rootreg, L2 container
  *        shapes and containers, L3 interfaces
  *
  * @}

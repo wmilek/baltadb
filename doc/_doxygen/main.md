@@ -1,7 +1,8 @@
 # API Reference
 
-This is the API documentation for [BaltaDB] — a crash-safe, layered
-key-value storage stack for Zephyr.
+This is the API documentation for [BaltaDB], an embedded database system for
+Zephyr: key-value stores, files and directories, and the data structures and
+crash-atomic object store they are built on, kept in flash.
 
 The public headers live under `include/app/lib/` and are grouped by layer:
 
