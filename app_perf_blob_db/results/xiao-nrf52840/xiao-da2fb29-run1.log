@@ -1,0 +1,80 @@
+[00:00:00.290,557] <inf> udc_nrf: Preinit
+*** Booting Zephyr OS build 4a405846193f ***
+[00:00:00.293,914] <inf> udc_nrf: Initialized
+[00:00:00.295,043] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.295,074] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.298,126] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.541,381] <inf> udc_nrf: Reset
+[00:00:00.541,442] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.645,477] <inf> udc_nrf: Reset
+blob_db perf 1.2.0  (N_OPS=100  VAL_LEN=24  node=32 B)
+[00:00:01.522,735] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+[00:00:01.578,552] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+bench mount empty :    1 ops in      47 ms  ->   21.276 ops/s  (    47000 us/op)
+   io mount empty: rd     18 ops/     842 B   wr     0 ops/       0 B   er    0 ops/       0 B
+bench maint  :    2 ops in      55 ms  ->   36.363 ops/s  (    27500 us/op)
+   io maint     : rd      0 ops/       0 B   wr     0 ops/       0 B   er    0 ops/       0 B
+bench prepend :  100 ops in    1352 ms  ->   73.964 ops/s  (    13520 us/op)
+   io prepend   : rd  11841 ops/  140500 B   wr   221 ops/    7536 B   er   21 ops/ 1373568 B   ampl rd 43.90x wr 2.35x
+  why prepend   : master rotations    0 (records    0)   bucket formats   21   compactions    0 (0 B live rewritten)
+bench read   :  100 ops in      97 ms  -> 1030.927 ops/s  (      970 us/op)
+   io read      : rd   1373 ops/   17866 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 5.58x wr 0.00x
+bench update :  100 ops in     445 ms  ->  224.719 ops/s  (     4450 us/op)
+   io update    : rd   2888 ops/   37456 B   wr   100 ops/    4800 B   er    0 ops/       0 B   ampl rd 11.70x wr 1.50x
+prepend checksum: 0xee3fa466
+bench maint  :    6 ops in     166 ms  ->   36.144 ops/s  (    27666 us/op)
+   io maint     : rd      0 ops/       0 B   wr     0 ops/       0 B   er    0 ops/       0 B
+bench append :  100 ops in    1167 ms  ->   85.689 ops/s  (    11670 us/op)
+   io append    : rd   2261 ops/   30298 B   wr   221 ops/    9912 B   er   21 ops/ 1373568 B   ampl rd 9.46x wr 3.09x
+  why append    : master rotations    0 (records    0)   bucket formats   21   compactions    0 (0 B live rewritten)
+bench read   :  100 ops in      93 ms  -> 1075.268 ops/s  (      930 us/op)
+   io read      : rd   1337 ops/   17434 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 5.44x wr 0.00x
+bench update :  100 ops in     416 ms  ->  240.384 ops/s  (     4160 us/op)
+   io update    : rd   3006 ops/   38872 B   wr   100 ops/    4800 B   er    0 ops/       0 B   ampl rd 12.14x wr 1.50x
+append checksum: 0x50f65666
+[00:00:06.158,111] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+bench mount list :    1 ops in      81 ms  ->   12.345 ops/s  (    81000 us/op)
+   io mount list: rd     33 ops/    1054 B   wr     0 ops/       0 B   er    0 ops/       0 B
+
+-- large objects (OBJ_LEN=65536  N_LARGE=4  N_PART=32  PART_LEN=64) --
+bench lg write  :    4 ops in    2883 ms  ->     88 KB/s  (   720750 us/op)
+   io lg write  : rd    627 ops/    8084 B   wr   165 ops/  267744 B   er   21 ops/ 1373568 B   ampl rd 0.03x wr 1.02x
+  why lg write  : master rotations    0 (records    8)   bucket formats   21   compactions    0 (0 B live rewritten)
+bench lg rewrite:    4 ops in    2694 ms  ->     95 KB/s  (   673500 us/op)
+   io lg rewrite: rd   3828 ops/   49104 B   wr   276 ops/  269520 B   er    0 ops/       0 B   ampl rd 0.18x wr 1.02x
+  why lg rewrite: master rotations    0 (records    8)   bucket formats    0   compactions    0 (0 B live rewritten)
+bench lg read   : 4096 ops in   10631 ms  ->     24 KB/s  (     2595 us/op)
+   io lg read   : rd  94636 ops/ 9508848 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 36.27x wr 0.00x
+lg read checksum: 0xca1e0000
+bench lg pread q0:   32 ops in     188 ms  ->     10 KB/s  (     5875 us/op)
+   io lg pread q0: rd   2184 ops/  106912 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 52.20x wr 0.00x
+bench lg pread q1:   32 ops in     192 ms  ->     10 KB/s  (     6000 us/op)
+   io lg pread q1: rd   2212 ops/  109246 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 53.34x wr 0.00x
+bench lg pread q2:   32 ops in     200 ms  ->     10 KB/s  (     6250 us/op)
+   io lg pread q2: rd   2218 ops/  109318 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 53.37x wr 0.00x
+bench lg pread q3:   32 ops in     195 ms  ->     10 KB/s  (     6093 us/op)
+   io lg pread q3: rd   2238 ops/  109172 B   wr     0 ops/       0 B   er    0 ops/       0 B   ampl rd 53.30x wr 0.00x
+bench lg pwrite :   32 ops in    1211 ms  ->      1 KB/s  (    37843 us/op)
+   io lg pwrite : rd   4820 ops/  137736 B   wr   160 ops/   76888 B   er    0 ops/       0 B   ampl rd 67.25x wr 37.54x
+  why lg pwrite : master rotations    0 (records   64)   bucket formats    0   compactions    0 (0 B live rewritten)
+partial vs whole-object write: 37843 us vs 673500 us/op  (17.80x)
+lg objects intact (65536 B each)
+[00:00:25.741,088] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+bench mount large :    1 ops in      73 ms  ->   13.698 ops/s  (    73000 us/op)
+   io mount large: rd     37 ops/    1070 B   wr     0 ops/       0 B   er    0 ops/       0 B
+
+-- churn (CHURN_OPS=1000  CHURN_SET=4  CHURN_LEN=512) --
+bench churn  : 1000 ops in   12061 ms  ->   82.911 ops/s  (    12061 us/op)
+   io churn     : rd  58465 ops/ 1784144 B   wr  1009 ops/  650752 B   er    9 ops/  588672 B   ampl rd 3.48x wr 1.27x
+  why churn     : master rotations    0 (records    0)   bucket formats    0   compactions    9 (122752 B live rewritten)
+churn plain      :   991 updates  avg      9778 us  max     14282 us
+churn compacting :     9 updates  avg    251844 us  max    312042 us
+churn amortized compaction: 2178 us per update
+churn contents verified after churn (4 blobs)
+[00:00:38.253,479] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+bench mount churn :    1 ops in     228 ms  ->    4.385 ops/s  (   228000 us/op)
+   io mount churn: rd     38 ops/    1118 B   wr     0 ops/       0 B   er    0 ops/       0 B
+churn contents verified after remount (4 blobs)
+lg objects unchanged by churn and remounts (0x4032e5bd)
+
+blob_db perf: all phases passed

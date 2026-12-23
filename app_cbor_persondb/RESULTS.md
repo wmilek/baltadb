@@ -2287,3 +2287,59 @@ High-performance mode needs #49's driver patch and
 nRF5340-DK. An nRF52840-DK that arrives with readback protection on must be
 unlocked first (`nrfutil device recover`, which erases its internal flash but
 not the MX25R).
+
+## 10c. XIAO nRF52840 Sense — 1 500 persons on a 2 MiB part
+
+The smallest store this app has run on: a quarter of the DKs' flash. 1 500
+persons fill it to 31.0 % live.
+
+### Setup
+
+- **Board:** Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840/sense`, Cortex-M4F
+  at 64 MHz, 256 KB RAM). Store on its external P25Q16H QSPI NOR: 2 MiB, 64 KB
+  blocks, 4 B writes. On UBI that is 32 PEBs and 22 blob_db buckets, against
+  128 and 118 on the DKs.
+- **Firmware:** `da2fb29` (main, format major 5), zephyr-ubi `v0.1.3`, Zephyr
+  `4a405846193f`, SDK 1.0.1, plus this app's
+  `boards/xiao_ble_nrf52840_sense.{conf,overlay}`. Bench-local only: a module
+  that resets into the bootloader on a 1200-baud touch and holds `main()`
+  until the USB console is open.
+- **Runs:** two, both `FRESH_START`, so both create and fill the store. Neither
+  is a steady-state run after a reboot, unlike run 2 of §10b.
+- **Footprint** (without the bench-local module): 136 652 B flash (16.9 % of the
+  788 KB application slot), 166 396 B RAM (63.5 %).
+
+Files: `results/xiao-nrf52840/xiao-n1500-da2fb29-run{1,2}.log`, raw console.
+
+### Results
+
+| | run 1 | run 2 |
+|---|--:|--:|
+| `open` (includes the format) | 2.17 s | 2.62 s |
+| `fill`, 1 500 persons, 6 commits | 204.4 s | 204.4 s |
+| `mutate` (64 assigned) | 8.22 s | 8.22 s |
+| `check` ms/op | 20.63 | 20.61 |
+| `byid` ms/op | 11.52 | 11.50 |
+| `miss` ms/op | 9.93 | 9.92 |
+| `put` ms/op | 149.9 | 150.0 |
+| `cbor` ms/op (no flash) | 1.210 | 1.210 |
+
+Both runs pass: 1 500 of 1 500 persons, `VERIFY PASS` before and after
+`mutate`, 0 bucket overflows, no `<err>`/`<wrn>`.
+
+- **Flash counters are identical in both runs, and equal `native_sim`'s** at
+  this geometry (2 MiB, 64 KB blocks, 4 B writes) on every bench line.
+- **Not comparable with §10a/§10b line by line**: scale, flash part, format
+  version and zephyr-ubi version all differ. `cbor`, which touches no flash, is
+  1.21 ms here against 1.15 ms on the nRF52840-DK in §10b.
+- **Not tested:** power loss during a write.
+
+### Reproducing
+
+```
+west build -p always -b xiao_ble/nrf52840/sense app_cbor_persondb \
+    -- -DCONFIG_APP_CBOR_PERSONDB_FRESH_START=y
+```
+
+The board has no debug probe: double-tap reset and copy `zephyr.uf2` to the
+drive that appears. The console is the board's own USB CDC ACM port.

@@ -1,6 +1,9 @@
 # Design change proposal — large payloads in `blob_db`
 
-Status: **proposal / for review** · 2026-08-09
+Status: **implemented** in #10 (2026-08-15); its per-feature format majors were
+later replaced by format features (`2026-10-28-master-log.md`). The current
+design is in `doc/layers/l1_blob_db.md` §5.4 and `doc/impl/l1_bucketlog.md`;
+this page is the record of how it was decided · 2026-08-09
 · Target contract: `doc/layers/l1_blob_db.md` (§3 R6/R7, §4, §5.4 D4)
 · Target implementation design: `doc/impl/l1_bucketlog.md` (§3, §5, §7, §13)
 · Governed by `doc/principles.md`

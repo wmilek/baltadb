@@ -13,15 +13,28 @@
   <img alt="API Documentation" src="https://img.shields.io/badge/API-documentation-3D578C?logo=c&logoColor=white">
 </a>
 
-**BaltaDB** is a **crash-safe, layered key-value storage stack for
-[Zephyr][zephyr]**, running on raw flash partitions or on a wear-leveled UBI
-volume. The name covers the whole stack; `blob_db`, `rootreg`, the containers,
-`kvdb` and `blobfs` are its components.
+**BaltaDB** is an **embedded database system for [Zephyr][zephyr]**. It keeps
+a device's persistent data — configuration, records, files and logs — in
+on-chip or external flash, and makes every change atomic against power loss.
+It is built for small microcontrollers: bounded RAM set at build time, no index
+to rebuild at boot, and only the parts Kconfig selects in the image.
 
-At the bottom sits `blob_db`: a store of blobs addressed by a stable `uint64_t`
-id, where every visible operation is atomic against power loss. On top of it,
-containers turn those ids into data structures and `kvdb` exposes the familiar
-string-key / byte-value API:
+The package contains:
+
+- **APIs to store data** — `kvdb`, named key-value stores; `blobfs`, files and
+  directories, also mountable as a Zephyr file system.
+- **Data structures** to build them and your own data model from — a hash map
+  (`kvhash`) and a bounded log (`logring`).
+- **The engine** — `blob_db`, a crash-atomic store of objects addressed by
+  stable 64-bit ids; the root registry (`rootreg`), from which everything is
+  found again after a reboot; and two flash back ends, a wear-leveled UBI
+  volume (default) or a raw partition.
+- **Tools** — shell commands, a diagnostics firmware (`app_diag`) and an
+  export / import format with a host script.
+- **Examples and measurements** — API samples, a worked CBOR database
+  (`app_cbor_persondb`), benchmarks on real boards, and a footprint breakdown.
+
+Storing a value takes a few calls:
 
 ```c
 #include <app/lib/blob_db.h>
@@ -43,7 +56,7 @@ kvdb_get(&db, "wifi.ssid", ssid, sizeof(ssid), &len);
 
 Nothing is cached across a reboot and nothing is rebuilt at mount: every
 structure is reachable from a single well-known integer (id `1`), so re-opening
-a store after power loss is one flash read, not an index rebuild. The design
+a store after power loss takes a few bounded reads, not an index rebuild. The design
 rationale for that — and for everything else — is in [`doc/`](doc/); this file
 is the map.
 
@@ -373,7 +386,7 @@ contracts and must never be depended on from above.
 | Document | Contents |
 |---|---|
 | [`doc/architecture.md`](doc/architecture.md) | the stack: layers, boundaries, composition model |
-| [`doc/principles.md`](doc/principles.md) | binding design principles (P1–P8) for every layer |
+| [`doc/principles.md`](doc/principles.md) | binding design principles (P1–P9) for every layer |
 | [`doc/layers/l0_flash.md`](doc/layers/l0_flash.md) | L0 — flash translation and the `blob_db_store` contract |
 | [`doc/layers/l1_blob_db.md`](doc/layers/l1_blob_db.md) | L1 — `blob_db` contract & requirements |
 | [`doc/layers/l1_model_container.md`](doc/layers/l1_model_container.md) | L1 — sufficiency proof + acceptance-test blueprint |
@@ -449,7 +462,7 @@ for out-of-tree Zephyr structure.
 ## Zephyr version
 
 The manifest tracks Zephyr `main`. The UBI layer is pinned to the
-[zephyr-ubi][ubi] `v0.1.0` release, which targets Zephyr 4.4; the backend in
+[zephyr-ubi][ubi] `v0.1.3` release, which targets Zephyr 4.4; the backend in
 `lib/blob_db/blob_db_store_ubi.c` is written against that release's API and
 on-flash format.
 

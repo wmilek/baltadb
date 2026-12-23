@@ -1,6 +1,6 @@
 # Addendum — what large payloads cost, under a filesystem workload
 
-Status: **analysis / for decision** · 2026-08-09
+Status: **decided** — its recommendations were implemented in #10 · 2026-08-09
 · Companion to `doc/proposals/2026-08-09-large-payloads.md`
 · Premise change: `blobfs` implemented **directly on `blob_db`**, not on an
   L2 `seq` chunk chain (`doc/layers/l3_interfaces.md` §4)

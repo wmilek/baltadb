@@ -557,8 +557,8 @@ Two more pieces make it a contract rather than a hint:
   | `depth`, `fanout` | top-level header | 1 blob read |
   | `buckets` | `fanout × n`, `n` from any sub-directory header | 1 more read at depth 2 |
   | `entry_bytes_limit` | payload − slot and key overhead | arithmetic, no flash |
-  | ~~entry count~~ | — | **excluded**: needs a counter rewritten on every insert and delete, which is the K5 traffic this proposal removes |
-  | ~~largest stored entry~~ | — | **excluded**: needs a walk of every bucket (B4 is O(n²)) |
+  | *(entry count)* | — | **excluded**: needs a counter rewritten on every insert and delete, which is the K5 traffic this proposal removes |
+  | *(largest stored entry)* | — | **excluded**: needs a walk of every bucket (B4 is O(n²)) |
 
   Note `entry_bytes_limit` is the *ceiling the map can accept*, not the largest
   entry stored. It is deliberately not named `max_entry_bytes`, which is the
@@ -1347,7 +1347,7 @@ code's twin or it is checking something else.
 
 ### 13.2 The nRF5340-DK, measured — and the prediction it refuted
 
-~~Nothing has run on the board.~~ Three runs have: 1 000, 5 000 and 10 000
+An earlier draft said nothing had run on the board. Three runs have since: 1 000, 5 000 and 10 000
 persons on UBI, captured in the application's `RESULTS.md` §8c–§8e and analysed
 in its §5e. The prediction above — that the operation-count win should matter
 *more* on hardware — was **wrong, and backwards**.

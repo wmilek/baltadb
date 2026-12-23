@@ -1,0 +1,45 @@
+[00:00:00.291,748] <inf> udc_nrf: Preinit
+*** Booting Zephyr OS build 4a405846193f ***
+[00:00:00.295,104] <inf> udc_nrf: Initialized
+[00:00:00.296,234] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.296,264] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.299,316] <inf> udc_nrf: SUSPEND state detected
+[00:00:00.663,482] <inf> udc_nrf: Reset
+[00:00:00.663,543] <inf> udc_nrf: RESUMING from suspend
+[00:00:00.767,395] <inf> udc_nrf: Reset
+
+persondb 1.0.0 — CBOR person/credential database
+[00:00:02.394,165] <inf> ubi: attached partition 3: image_seq=0x0c7cf0b4, 1 volumes, revision 2
+[00:00:03.763,000] <inf> persondb: created store for 1500 persons: people map depth 2, 256 buckets; credential map depth 2, 256 buckets
+open         :   2166 ms
+prepare      :    168 ms (6 maintenance steps)
+fill         : 204377 ms  1500 written, 1500/1500 total, 6 commits
+verify       :  12375 ms  256 persons, 647 cards
+VERIFY PASS
+mutate       :   8222 ms  rev 0 -> 1  (0 revoked, 64 assigned)
+re-verify    :   9040 ms  256 persons, 658 cards
+VERIFY PASS
+
+bench check :   200 ops in  4125793 us ->    48.48 ops/s    20628 us/op   400 store ops  53197 flash ops   1262322 B  amp 15x
+io check       : rd  53197 ops/  1262322 B  wr      0 ops/        0 B  er     0 ops/        0 B
+             : 200 granted, 0 denied, 0 unknown, 0 expired
+bench byid  :   200 ops in  2304474 us ->    86.79 ops/s    11522 us/op   200 store ops  26731 flash ops    828358 B  amp 10x
+io byid        : rd  26731 ops/   828358 B  wr      0 ops/        0 B  er     0 ops/        0 B
+bench miss  :   200 ops in  1986206 us ->   100.69 ops/s     9931 us/op   200 store ops  27012 flash ops    435433 B  amp 94x
+io miss        : rd  27012 ops/   435433 B  wr      0 ops/        0 B  er     0 ops/        0 B
+bench put   :   200 ops in 29980286 us ->     6.67 ops/s   149901 us/op   905 store ops  159047 flash ops   7277779 B  amp 82x
+io put         : rd 158300 ops/  4581755 B  wr    726 ops/  1322456 B  er    21 ops/  1373568 B
+bench cbor  :   200 ops in   241974 us ->   826.54 ops/s     1209 us/op     0 store ops      0 flash ops         0 B  amp 0x
+io cbor        : rd      0 ops/        0 B  wr      0 ops/        0 B  er     0 ops/        0 B
+
+store
+  partition   : 2097152 B (2048 KiB)
+  maps        : person (depth 2, 256 buckets) + credential (depth 2, 256 buckets)
+  persons     : 1500 of 1500   credentials: 3753
+  mean entry  : 433 B
+  live content: 650988 B = 31.0 % of the partition
+  bucket overflows: 0
+  NOTE: physical occupancy (live + uncompacted garbage) is not
+        observable through the API — see FINDINGS.md B3.
+
+persondb: done — store at rev 1; rerun to prove persistence
