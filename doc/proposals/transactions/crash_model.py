@@ -205,7 +205,11 @@ class Store:
 
     # -- compaction --------------------------------------------------------
 
-    def compact(self, b):
+    def compact(self, b, replacing=None):
+        """@p replacing: the id about to get a new slot from the open
+        transaction. Its earlier slot of that transaction goes now, so an id
+        never needs room for three versions; if the append then fails, the
+        caller has to abort."""
         self.stats["compact"] += 1
         out = []
         log = self.f.buckets[b]
@@ -214,6 +218,8 @@ class Store:
                 continue
             later = [t for t in log[n + 1:] if t.id == s.id and self.counts(t)]
             mine = self.mine(s)
+            if mine and s.id == replacing:
+                continue
             if self.r.keep_old and not mine:
                 # What a rollback of the open transaction would bring back.
                 later = [t for t in later if not self.mine(t)]
@@ -245,7 +251,7 @@ class Store:
                 self.master_commit(self.tx + 1)
             self.began = True
         if len(self.f.buckets[b]) >= BUCKET_SLOTS:
-            self.compact(b)
+            self.compact(b, id_ if self.open else None)
             if len(self.f.buckets[b]) >= BUCKET_SLOTS:
                 raise NoSpace
         self.write_slot(b, Slot(id_, val, self.tx if self.open else None))

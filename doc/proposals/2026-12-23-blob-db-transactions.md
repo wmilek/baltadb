@@ -31,10 +31,10 @@ loses data in the crash model (§4):
    one rotten record must not undo it.
 
 In the upper layers, transactions replace the intent machinery of the model
-containers and of blobfs, close the crash leaks that violate P7 in kvhash,
-kvdb, blobfs and persondb, and make blobfs renames across directories
-possible. `rootreg` and single-key updates gain nothing and should not use
-them (§6).
+containers and of blobfs, and close the crash leaks that violate P7 in kvhash,
+kvdb, blobfs and persondb. The gain in persondb is fewer broken states, not much
+less code (§6.1). `rootreg` and single-key updates gain nothing and should not
+use them (§6).
 
 ---
 
@@ -95,7 +95,17 @@ Rules for callers:
 - **Do not take another library's lock inside a transaction** if that library
   calls `blob_db` while holding it. Today that is only the Zephyr `fs_*`
   adapter for blobfs; `blobfs_*` itself is fine.
-- **Abort is for errors, not control flow.** It rewrites buckets (§7).
+- **Abort is for errors, not control flow.** It rewrites buckets (§7). Expected
+  answers such as "not found", "exists" or "full" must be found before the first
+  write. A container must not abort on them either, or it dooms its caller's
+  transaction: `kvhash_del()` of a missing key is one case.
+- **One exit.** A plain `return` between begin and the end leaves the store
+  locked, and later calls on that thread nest inside a transaction that never
+  commits.
+- **A nested call is not durable when it returns 0**, only when the outermost
+  commit does. `kvdb.h` and `blobfs.h` promise more today and must say so.
+- **An interrupted removal did not happen.** After a rolled-back revoke, the
+  card still works (§6.1, open decision 7).
 
 ## 3. The mechanism
 
@@ -145,7 +155,11 @@ falls back to a state from before the transaction, not from inside it.
 - **Compaction with T open** keeps, for each id, the newest slot from before T
   and the newest slot of T, tombstones of T included. The other slots go as
   they do today. Numbers stay in the slots, so compaction in AUTH mode still
-  copies slots byte for byte.
+  copies slots byte for byte. There is one exception: compaction that makes room
+  for a new version of an id drops T's earlier slot of that id. Mount only
+  guarantees room for two versions of a largest blob, and without this rule a
+  transaction that writes one id twice would need three. If the append then
+  fails, the transaction is doomed.
 - **Rollback**, at abort or at mount, compacts every bucket that holds a slot
   of T, dropping those slots. Then a record with `tx_seq = T+1` closes the
   window. The result is never larger than the bucket was, so it cannot fail for
@@ -167,24 +181,25 @@ verifies:
    their transaction is what was lost.
 
 If a bucket cannot be compacted because it is damaged or holds a foreign slot,
-its dead slots stay ignored by the rule in §3.3, the store keeps working, and
-the next begin returns `-EIO`.
+its dead slots stay ignored by the rule in §3.3 and single operations keep
+working, but every later begin returns `-EIO`. One bad bucket then stops every
+operation that needs a transaction, in all layers (open decision 5).
 
 ## 4. Evidence: what the counter needs
 
 The crash model runs random histories, cuts power at random writes (recovery
-included), and checks every read after mount. Out of 40 000 histories per cell,
+included), and checks every read after mount. Out of 20 000 histories per cell,
 these ended in a forbidden state:
 
 | Variant | cuts only | + 1 rotten record | + 2 rotten records | + 1 lost master sector |
 |---|---:|---:|---:|---:|
 | **As proposed** | 0 | 0 | 0 | 0 |
-| Bare counter: valid if number ≤ committed, nothing removed | 29516 | 29530 | 29505 | 29490 |
-| Compaction unaware of the open transaction | 3083 | 3214 | 3104 | 3058 |
-| One closing record | 0 | 23282 | 0 | 0 |
-| Mount does not complete the pair (§3.4 rule 3) | 0 | 95 | 0 | 0 |
-| Two bad records still roll back (§3.4 rule 2) | 0 | 0 | 22059 | 0 |
-| Begin does not reserve log room (§3.2) | 0 | 0 | 2112 | 4932 |
+| Bare counter: valid if number ≤ committed, nothing removed | 14757 | 14755 | 14735 | 14748 |
+| Compaction unaware of the open transaction | 1559 | 1607 | 1566 | 1536 |
+| One closing record | 0 | 11677 | 0 | 0 |
+| Mount does not complete the pair (§3.4 rule 3) | 0 | 47 | 0 | 0 |
+| Two bad records still roll back (§3.4 rule 2) | 0 | 0 | 11051 | 0 |
+| Begin does not reserve log room (§3.2) | 0 | 0 | 1063 | 2454 |
 
 - "Number ≤ committed" **with** removal passes too. The two tests are
   equivalent once dead slots are removed; §3.3 uses equality because it needs
@@ -233,8 +248,8 @@ to recover from a crash.
 |---|---|---|---|
 | Model map (`l1_model_container.md`) | intent blob, 5-step protocol, roll-forward or back: 105 of 410 lines. Insert is 5 slot writes | no intent, no recovery, no abort path. 3 slot writes + 3 records | **much simpler** |
 | Model list | the same: 100 of 504 lines. Insert is 6 slot writes | 4 slot writes + 3 records; both link directions change together | **much simpler** |
-| blobfs | rename intent in the superblock, finished at mount and before each unlink or rename: 66 of 690 lines, plus the setup in `blobfs_rename()`. Three windows orphan a blob or a Map | rename is one `set` and one `del` in a transaction. The windows close. The recovery reason for `-EXDEV` goes | **much simpler** |
-| persondb | person record and card index in a fixed order, opposite for assign and revoke, plus redo logic; creation leaks 17 Maps on a cut (B8, major) | order stops mattering for safety; creation is all or nothing | **simpler, and fixes B8** |
+| blobfs | rename intent in the superblock, finished at mount and before each unlink or rename: about 120 of 690 lines, setup included. Three windows orphan a blob or a Map | rename is one `set` and one `del` in a transaction. The windows close | **much simpler** |
+| persondb | person record and card index written in a fixed order, with a repair path; creation strands up to 46 blobs on a cut (B8, major) | adding is all or nothing, creation too (§6.1) | **safer, about the same size** |
 | kvhash | a new bucket, a spilled value and a two-level create can leak on a cut | the leaks close. Only the `undo:` path goes | **correct, slightly simpler** |
 | kvdb | creation can orphan the structure | closes | **correct, same size** |
 | logring | eviction intent inside the root, which already costs no extra write | could go, but works | little gain |
@@ -255,12 +270,50 @@ return txn_end(rc);           /* commit on 0, else abort and return rc */
 learn about it. That is one implementation with one set of crash tests, in
 place of one per container.
 
+**Renames across directories** do not need transactions. The intent already
+records both directories. What is missing is a check that a directory is not
+moved into its own subtree, and either design needs it.
+
 **Large `destroy` calls** keep their resumable stamp. One transaction over
 thousands of blobs would touch every bucket, and undoing it would rewrite them.
 
 **Open PRs.** PR #126 has two halves: the fixed-size superblock stays useful,
 and the separate intent blob would be removed again. PR #134 (`seq`) commits
 with one write per mutation and does not need this.
+
+### 6.1 persondb, operation by operation
+
+A person's cards live in two maps: the record lists them, and the card index
+resolves a card to its person. Two maps cannot change together today, so
+persondb picks the order in which every cut denies access (rule F5).
+
+| Operation | Today | With transactions |
+|---|---|---|
+| `card_assign` | record, then index. A cut leaves a card listed but dead, so a repeat must rewrite the index even if the card is listed | both or neither; a repeat has nothing to repair |
+| `person_put`, `person_add` | record, then **every** card again. A cut or a full bucket leaves part of the cards dead | all or nothing, and only the added cards are written: a replace that keeps its 2 cards is 1 map write, not 3 (measured) |
+| `open`, first time | registry entry, two maps, superblock last. A cut or an error strands up to 46 blobs at 8 000 persons | no store or a whole one |
+| `destroy`, last two steps | superblock, then registry entry. `open` must recognise an entry without a superblock | both or neither; `open` reports that state as damage |
+| moving a card to another person (new) | revoke, then assign; a cut leaves the card with nobody | one step |
+| `card_revoke`, `person_delete` | index first, so the first write already denies. A cut leaves a card listed but dead, and only the form that names the person can finish the job | both or neither; repeating either form works. An interrupted revoke did not happen: the card still works |
+| permissions, rename, validity, progress | one map write | keep as today |
+| `destroy` of the maps, fill batches, mutate rounds | resumable | keep as today: they touch nearly every bucket |
+
+- **The price is rule F5.** Today every cut inside a revoke denies. With a
+  transaction, a cut or an error leaves the card working until the call is
+  repeated. A cut just before the first write does that today as well, so a
+  caller already has to treat a revoke without a success as not done.
+- **It is all or none.** Keeping today's order for revoke alone would keep the
+  state "listed but not indexed", and with it the repair code in `card_assign`
+  and `person_put`.
+- **It is not much less code.** In a prototype, the record and card functions
+  went from 136 to 129 code lines. What goes is the ordering argument, the
+  repair path and half of the text that explains them. The prototype stubs the
+  transaction calls, so it shows the code and the normal behaviour, not crash
+  safety.
+- **One bug comes first.** `person_put` takes a card from its holder and leaves
+  the holder's record listing it. As long as it does, "listed" does not mean
+  "indexed", and the repair path has to stay. `card_revoke_from` stays either
+  way: naming the person also protects against revoking someone else's card.
 
 ## 7. Cost
 
@@ -272,9 +325,14 @@ with one write per mutation and does not need this.
 | Rollback, at abort or mount | one pass over the slot headers, and **one bucket rewrite per bucket touched** |
 | RAM | the counter, the depth and a flag: a few bytes, independent of the transaction's size (P3) |
 
-- **Rollback is the expensive case.** A 64 KB erase takes about 0.5 s on the
-  nRF5340-DK's flash (`app_perf_blob_db/RESULTS.md`). A cut inside a
-  transaction that touched three buckets adds about 1.5 s to the next mount.
+- **Rollback is the expensive case.** On the nRF5340-DK's 64 KB sectors, an
+  update that compacts takes 0.69 s on average with the default UBI backend and
+  2.68 s on `flash_area` (`app_perf_blob_db/RESULTS.md`). A cut inside a
+  transaction that touched three buckets therefore adds about 2 s, or 8 s, to the
+  next mount.
+- **Creating a large store is the worst small transaction.** persondb at 8 000
+  persons writes 48 blobs with consecutive ids, so into 48 buckets. A cut there
+  costs about 33 s at the next mount, once. Today it costs nothing but leaks.
 - **Space.** Until commit, a bucket holds both versions of every id the
   transaction changed there. A nearly full bucket can return `-ENOSPC` where
   separate updates would have fitted, and the caller then aborts.
@@ -292,7 +350,7 @@ with one write per mutation and does not need this.
   slot rots, reads fall back to a value that was never committed.
 - **Replacing `seg_owner` with an internal transaction.** The segment sweep
   appends one tombstone per orphan. A rollback would rewrite every bucket the
-  object touched, up to 0.5 s each. Large writes outside a transaction keep
+  object touched, about 0.7 s each. Large writes outside a transaction keep
   `seg_owner`; inside one, their slots are numbered like any other.
 - **Ownership tags and a garbage collector.** Fixes the leaks, but not updates
   that must change two live blobs together.
@@ -304,7 +362,8 @@ with one write per mutation and does not need this.
    of a transaction and of its recovery, in all three protection modes, with
    the small test master log so rotation is covered.
 3. kvhash, kvdb and blobfs. Remove blobfs' intent. Leak checks after every cut.
-4. persondb: creation, assign and revoke. Close B8.
+4. persondb: fix the card ownership bug first, then creation, assign, revoke,
+   put and delete (§6.1). Close B8.
 5. Model container documents: transactions become the first pattern. Remove the
    `container_intent` skeleton, which was never implemented.
 
@@ -322,6 +381,15 @@ with one write per mutation and does not need this.
    as damage, keep the transaction, and report an event. The alternative is to
    refuse the mount. That denies an attacker the partial transaction, but one
    lost master sector then stops the device.
+5. **A bucket that cannot be rolled back.** Proposed: begin fails until a
+   format. The alternative is to remember several dead numbers, so that one
+   damaged bucket does not stop transactions everywhere.
+6. **Who needs the feature.** blobfs and persondb can only drop their own crash
+   code if they require `CONFIG_BLOB_DB_TXN` and refuse a store formatted
+   without it.
+7. **An interrupted revoke in persondb.** Proposed: it did not happen, and F5
+   becomes "old state or new state". The alternative keeps "every cut denies"
+   and gives up most of the gain in persondb.
 
 ## 11. Not verified
 
