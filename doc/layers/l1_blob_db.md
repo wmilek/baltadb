@@ -36,6 +36,7 @@ container (`l1_model_container.md`).
 ┌──────────────────────────────────────────────────────────┐
 │  blob_db  — stable u64 ids, never reused                 │
 │             crash-atomic single operations               │
+│             and transactions (optional)                  │
 └──────────────────────────────────────────────────────────┘
               │   flash_area_*
               ▼
@@ -59,6 +60,7 @@ rely on nothing beyond it.
 | **Reorganization transparency** | Internal reorganization (garbage collection, compaction, moves) never changes an id. A blob you can `get` today is reachable by the same id afterwards. |
 | **No reuse** | A dead id is never returned by `alloc_id` again. The next allocated id is strictly greater than every id ever seen. |
 | **Atomicity of single operations** | Each `update`/`delete` is atomic with respect to crash: either it takes effect fully or it doesn't (on next mount). Partial writes are detected and discarded — never surfaced as data. |
+| **Transactions** (`CONFIG_BLOB_DB_TXN`) | Every `update`, `write` and `delete` between `txn_begin` and `txn_commit` takes effect together, whatever ids it touches: after a crash before commit returns, either all of them did or none. Before commit is called, it is always none. Ids allocated inside are not returned to the allocator (decision D6, §5.6). |
 | **No partial reads** | `get` either returns the complete payload that was committed at some point, or returns `-ENOENT`/`-EIO`. It never returns partial bytes from an in-flight write. |
 | **Authenticity** (protected builds) | With `CONFIG_BLOB_DB_PROTECT`, `get` never returns bytes whose tag did not verify — bytes changed on flash, moved from another id, or taken from another store — and never reports `-ENOENT` for a blob in a bucket it cannot authenticate. Both answer `-EIO`. |
 
@@ -125,7 +127,8 @@ Any implementation of this contract must satisfy:
   is a Kconfig option; no structural limit other than partition size. The
   cap a geometry can sustain depends on the protection mode, which adds a tag
   and, when encrypting, a nonce to every stored payload: on 4 KB sectors
-  2026 B unprotected, 2002 B authenticated, 1990 B encrypted (8-byte tags).
+  2026 B unprotected, 2002 B authenticated, 1990 B encrypted (8-byte tags),
+  each 4 B less with transactions.
 - **R7 — Transient buffers are stack-allocated and bounded** (≤ one erase
   sector; 4 KB target on `native_sim`).
 
@@ -202,6 +205,25 @@ int      blob_db_write(uint64_t id, size_t offset, const void *buf, size_t len);
  * factory reset / tests. */
 int      blob_db_format(void);
 
+/* ---- Transactions (optional; CONFIG_BLOB_DB_TXN, default off) -------------
+ * Everything between begin and commit is one step with respect to a crash
+ * (§2, decision D6). Begin takes the library lock and keeps it until the end,
+ * so other threads' calls wait and nobody sees uncommitted data. Levels nest:
+ * only the outermost commit commits, and an inner abort dooms the whole. */
+
+/* 0 | -ENOTSUP (store formatted without the feature) | -EIO | -ECANCELED (the
+ * open transaction can only be rolled back) | -ENODEV. On failure nothing is
+ * held, and no commit or abort may follow. */
+int blob_db_txn_begin (void);
+
+/* 0 = durable, for the outermost level. -ECANCELED = rolled back, because an
+ * inner level aborted or a call left an object half written. -EIO = the store
+ * refuses writes until a remount, which finds all of it or none. */
+int blob_db_txn_commit(void);
+
+/* Undo everything since the outermost begin. */
+int blob_db_txn_abort (void);
+
 /* ---- Batch operations (optional; CONFIG_BLOB_DB_MULTI, default off) -------
  * A batch is an UNORDERED SET of independent single operations (decision D6):
  * each element is individually atomic per §2 and carries its own result,
@@ -236,7 +258,9 @@ int blob_db_multi_delete(const uint64_t *ids, int  *results,     size_t n);
 
 Errors: `-ENOENT`, `-ENOSPC`, `-ENOMEM`, `-EINVAL`, `-EIO`, `-ENODEV` (not
 mounted), `-EALREADY` (double mount), `-ENOTSUP` (foreign on-flash format, or a
-write to data this build cannot read).
+write to data this build cannot read), `-ECANCELED` (the open transaction can
+only be rolled back), `-EBUSY` (`unmount`, `format`, `erase_all` or `maintain`
+inside a transaction).
 
 **Mount never destroys a store it does not understand.** A partition whose
 master sectors read as *erased* is virgin and is formatted. A partition
@@ -262,6 +286,9 @@ What client recovery relies on — at most one container mutation in flight
 per database (`l1_model_container.md` §6) — is therefore still the caller's
 to provide, as under v1: a mutation spanning several calls, and the shared
 scratch buffers of the containers above, need the caller to serialize them.
+A transaction holds the lock from begin to its end, so it is atomic towards
+other threads too. It must end on the thread that began it, and must not wait
+for another thread meanwhile.
 
 **Maintenance:** `blob_db_maintain(budget, &result)` does up to `budget`
 steps of the erases an implementation can do ahead of time — at most one
@@ -377,11 +404,40 @@ needs RAM ∝ visited items, against P3), or writes must be blocked/fixed-up
 while iterating (`-EBUSY` coupling), and the promise would bind every future
 allocator (D1) to iteration-stability. Same narrow-contract shape as D3.
 
-### 5.6 D6 — Batch operations: allowed as optimization, never as transaction
+### 5.6 D6 — Atomicity across operations: transactions, not batches (amended)
 
-Batch variants (`multi_get` / `multi_exists` / `multi_update` / `multi_delete`)
-**may** be added as pure optimizations. Their semantics are fixed now so the
-implementation room exists without contract growth:
+**Decision: `txn_begin` / `txn_commit` / `txn_abort` make a sequence of
+operations one step with respect to a crash (§2). It is an option, off by
+default (`CONFIG_BLOB_DB_TXN`), and a client that starts no transaction pays
+nothing.** The scope is the whole store: a transaction may span any number of
+ids, and so of containers.
+
+This reverses the first version of D6, which rejected atomicity across
+operations because "it would require an internal journal with mount-time redo".
+The bucket log needs neither. It keeps an id's old version until compaction, so
+the undo information is already on flash; a slot written in a transaction only
+adds the transaction's number, and one master record decides whether that number
+counts (`doc/impl/l1_bucketlog.md` §3.8). Client discipline, the alternative D6
+relied on, had left leaks in kvhash, kvdb, blobfs and persondb
+(`doc/proposals/2026-12-23-blob-db-transactions.md` §1).
+
+What the contract asks of a caller:
+
+- **A failed call undoes nothing by itself.** The caller aborts. Abort is for
+  errors: it costs a rewrite of every bucket the transaction wrote to.
+- **State read into RAM inside a transaction is stale after its abort.**
+- **An operation nested in a larger transaction is durable only when the
+  outermost commit returns.**
+- **Room.** Both versions of an id exist until the commit, so `-ENOSPC` can come
+  where separate updates would have fitted.
+
+Another allocator (D1) may refuse with `-ENOTSUP`, as a store formatted without
+the feature does.
+
+**Batches stay what they were.** Batch variants (`multi_get` / `multi_exists` /
+`multi_update` / `multi_delete`) **may** be added as pure optimizations. Their
+semantics are fixed now so the implementation room exists without contract
+growth:
 
 > A batch is an **unordered set of independent single operations**: each
 > element individually atomic per §2, per-element result codes, **no
@@ -396,7 +452,8 @@ reads. Primary consumers are the bulk workloads D5 creates: fsck-style
 verification of collected id lists and mark-and-sweep existence checks. The
 unordered-set semantics compose with the model container unchanged, because
 the prepare and cleanup phases are order-independent by construction; the
-commit remains a single `update` and is never batched.
+commit remains a single `update` and is never batched. A batch inside a
+transaction is atomic with it, like any other call.
 
 The four entry points are defined in §4 (`multi_get` / `multi_update` /
 `multi_exists` / `multi_delete`), behind `CONFIG_BLOB_DB_MULTI` so they cost
@@ -406,10 +463,9 @@ duplicate ids UB. Reads are the strongest beneficiary in the bucket-log
 allocator; writes coalesce only for the rare ids that share a bucket (impl
 notes: `doc/impl/l1_bucketlog.md`).
 
-Rejected: an *atomic* multi-update (a transaction API). It would require an
-internal journal with mount-time redo — the intent mechanism moved into the
-library, made mandatory for all clients and binding every allocator (D1).
-Multi-op atomicity remains client discipline per the model container.
+Rejected: a redo journal (every payload written twice, and replay at mount), and
+collecting a transaction's writes in RAM until commit (unbounded RAM, against
+R1, and still no atomic step across buckets).
 
 ### 5.7 D7 — Reserved root id: the library binds id = 1 at format
 

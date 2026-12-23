@@ -52,6 +52,8 @@
 #define PR_F_SEALED      0x01
 #define PR_F_TOMBSTONE   0x02
 #define PR_F_COMPACTED   0x10
+#define PR_F_TXN         0x40
+#define PR_TXN           4
 
 /* The protected master header of the major-5 format
  * (doc/proposals/2026-10-28-master-log.md §3.1): the 64-byte header, then a
@@ -215,7 +217,8 @@ static size_t crc_off(uint8_t flags, uint16_t val_len)
 {
 	const size_t nonce = (flags & PR_F_COMPACTED) ? 0 : PR_NONCE;
 
-	return PR_HEAD + nonce + val_len + PR_TAG;
+	return PR_HEAD + ((flags & PR_F_TXN) ? PR_TXN : 0) + nonce + val_len +
+	       PR_TAG;
 }
 
 /* Recompute the CRC of the slot at @p off of the staged sector, as a forger
@@ -745,6 +748,30 @@ static int nonce_cmp(const void *a, const void *b)
 	return memcmp(a, b, 12);
 }
 
+/* No nonce recorded so far, and no counter value whatever its salt, was used
+ * twice. */
+static void expect_nonces_unique(void)
+{
+	zassert_false(nonce_overflow, "raise NONCE_MAX");
+
+	/* Whole nonces. */
+	qsort(nonces, n_nonces, 12, nonce_cmp);
+	for (size_t i = 1; i < n_nonces; i++) {
+		zassert_true(memcmp(nonces[i - 1], nonces[i], 12) != 0,
+			     "nonce used twice");
+	}
+	/* Counter values alone: the ceiling, not the salt, keeps them apart. */
+	for (size_t i = 0; i < n_nonces; i++) {
+		memset(nonces[i], 0, 4);
+	}
+	qsort(nonces, n_nonces, 12, nonce_cmp);
+	for (size_t i = 1; i < n_nonces; i++) {
+		zassert_true(memcmp(nonces[i - 1], nonces[i], 12) != 0,
+			     "counter value %llu used twice",
+			     (unsigned long long)sys_get_le64(&nonces[i][4]));
+	}
+}
+
 /* No nonce, and no counter value whatever the salt, is used twice: across
  * remounts (each one as abrupt as a power cut, since blob_db writes nothing
  * at unmount), ceiling writes, and repeated compactions of one bucket. */
@@ -766,25 +793,8 @@ ZTEST(blob_db_protect, test_no_nonce_is_used_twice)
 		zassert_ok(blob_db_unmount());
 		zassert_ok(blob_db_mount());
 	}
-	zassert_false(nonce_overflow, "raise NONCE_MAX");
 	zassert_true(n_nonces > 1000, "too few nonces recorded: %zu", n_nonces);
-
-	/* Whole nonces. */
-	qsort(nonces, n_nonces, 12, nonce_cmp);
-	for (size_t i = 1; i < n_nonces; i++) {
-		zassert_true(memcmp(nonces[i - 1], nonces[i], 12) != 0,
-			     "nonce used twice");
-	}
-	/* Counter values alone: the ceiling, not the salt, keeps them apart. */
-	for (size_t i = 0; i < n_nonces; i++) {
-		memset(nonces[i], 0, 4);
-	}
-	qsort(nonces, n_nonces, 12, nonce_cmp);
-	for (size_t i = 1; i < n_nonces; i++) {
-		zassert_true(memcmp(nonces[i - 1], nonces[i], 12) != 0,
-			     "counter value %llu used twice",
-			     (unsigned long long)sys_get_le64(&nonces[i][4]));
-	}
+	expect_nonces_unique();
 
 	uint8_t buf[sizeof(val)];
 	size_t got = 0;
@@ -794,3 +804,112 @@ ZTEST(blob_db_protect, test_no_nonce_is_used_twice)
 	zassert_mem_equal(buf, val, sizeof(val));
 }
 #endif
+
+/* 7. Transactions ----------------------------------------------------------- */
+
+#if defined(CONFIG_BLOB_DB_TXN)
+/* txn.c: writes and erases fail while the power is off. */
+void blob_db_test_txn_power(bool on);
+
+/* Undo by power cut: begin, @p calls updates, no commit. Unmounts. */
+static void interrupt_transaction(uint64_t id, int calls)
+{
+	char val[48];
+
+	memset(val, 'n', sizeof(val));
+	zassert_ok(blob_db_txn_begin());
+	for (int i = 0; i < calls; i++) {
+		zassert_ok(blob_db_update(id, val, sizeof(val)));
+	}
+	blob_db_test_txn_power(false);
+	zassert_equal(blob_db_txn_abort(), -EIO);
+	zassert_ok(blob_db_unmount());
+	blob_db_test_txn_power(true);
+}
+
+#if defined(CONFIG_BLOB_DB_TEST_PROTECT_HOOKS)
+/* A rollback writes over nothing and reseals what it keeps, so the nonces of
+ * the slots it drops are not used again, in this session or after a mount. */
+ZTEST(blob_db_protect, test_transactions_use_no_nonce_twice)
+{
+	const uint64_t x = put("x", 1);
+	const uint64_t y = alloc_same_bucket(x);
+	char val[64];
+
+	n_nonces = 0;
+	nonce_overflow = false;
+	memset(val, 'v', sizeof(val));
+	for (int round = 0; round < 12; round++) {
+		zassert_ok(blob_db_txn_begin());
+		for (int i = 0; i < 40; i++) {
+			zassert_ok(blob_db_update(i & 1 ? x : y, val,
+						  sizeof(val)));
+		}
+		zassert_ok(round & 1 ? blob_db_txn_commit()
+				     : blob_db_txn_abort());
+		zassert_ok(blob_db_update(x, val, 20));
+		interrupt_transaction(y, 7);
+		zassert_ok(blob_db_mount());
+	}
+	zassert_true(n_nonces >= 12 * 48, "too few nonces recorded: %zu", n_nonces);
+	expect_nonces_unique();
+}
+#endif
+
+/* A transaction's number is authenticated like the id beside it. */
+ZTEST(blob_db_protect, test_forged_transaction_number_reads_eio)
+{
+	SKIP_UNLESS_RAW();
+
+	const uint64_t id = put("older", 5);
+
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_update(id, "newer", 5));
+	zassert_ok(blob_db_txn_commit());
+
+	const struct slot_loc loc = locate(id);
+	const uint16_t bid = (uint16_t)(id % n_buckets());
+
+	zassert_true(loc.flags & PR_F_TXN);
+	zassert_ok(blob_db_unmount());
+	stage_bucket(bid);
+	sector[loc.off + PR_HEAD] += 2;
+	reseal_crc(loc.off);
+	raw_rewrite_sector(bucket_off(bid), sector);
+	zassert_ok(blob_db_mount());
+	expect_eio(id);
+}
+
+/* A committed slot renumbered to the transaction a power cut left open would
+ * be dropped by its rollback, and the older version served, if the rollback
+ * took the number at its word. It stays, and reads -EIO. */
+ZTEST(blob_db_protect, test_slot_forged_into_an_open_transaction_is_kept)
+{
+	SKIP_UNLESS_RAW();
+
+	const uint64_t id = put("older", 5);
+	const uint64_t other = alloc_same_bucket(id);
+
+	zassert_ok(blob_db_update(other, "other", 5));
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_update(id, "newer", 5));
+	zassert_ok(blob_db_txn_commit());
+
+	const struct slot_loc loc = locate(id);
+	const uint16_t bid = (uint16_t)(id % n_buckets());
+
+	interrupt_transaction(other, 1);
+	stage_bucket(bid);
+	/* Committed as T, and the open one is T + 2. */
+	sector[loc.off + PR_HEAD] += 2;
+	reseal_crc(loc.off);
+	raw_rewrite_sector(bucket_off(bid), sector);
+	zassert_ok(blob_db_mount());
+
+	expect_eio(id);
+	expect(other, "other");
+	zassert_ok(blob_db_unmount());
+	zassert_ok(blob_db_mount());
+	expect_eio(id);
+}
+#endif /* CONFIG_BLOB_DB_TXN */

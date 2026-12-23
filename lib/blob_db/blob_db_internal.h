@@ -77,6 +77,10 @@
  * same id in the same bucket (incompat feature BLOB_DB_FEAT_DELTA), laid out
  * as struct blob_db_delta_hdr followed by the changed bytes. */
 #define BLOB_DB_SLOT_F_DELTA      (1u << 5)
+/* TXN marks a slot written inside a transaction (incompat feature
+ * BLOB_DB_FEAT_TXN). The transaction's number, 4 bytes, follows the id. It
+ * combines with every flag but DELTA. */
+#define BLOB_DB_SLOT_F_TXN        (1u << 6)
 
 /* Every flag bit this version understands. A slot carrying a bit outside this
  * mask was written by software we do not understand, and its payload must not
@@ -102,22 +106,29 @@
 	(BLOB_DB_SLOT_F_SEALED | BLOB_DB_SLOT_F_TOMBSTONE)
 #endif
 #if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
-#define BLOB_DB_SLOT_F_KNOWN                                                   \
-	(BLOB_DB_SLOT_F_KNOWN_BASE | BLOB_DB_SLOT_F_COMPACTED)
+#define BLOB_DB_SLOT_F_KNOWN_PROT BLOB_DB_SLOT_F_COMPACTED
 #else
-#define BLOB_DB_SLOT_F_KNOWN      BLOB_DB_SLOT_F_KNOWN_BASE
+#define BLOB_DB_SLOT_F_KNOWN_PROT 0u
 #endif
+#if defined(CONFIG_BLOB_DB_TXN)
+#define BLOB_DB_SLOT_F_KNOWN_TXN  BLOB_DB_SLOT_F_TXN
+#else
+#define BLOB_DB_SLOT_F_KNOWN_TXN  0u
+#endif
+#define BLOB_DB_SLOT_F_KNOWN                                                   \
+	(BLOB_DB_SLOT_F_KNOWN_BASE | BLOB_DB_SLOT_F_KNOWN_PROT |               \
+	 BLOB_DB_SLOT_F_KNOWN_TXN)
 
 /* Whether a slot's flags byte says something this build cannot read: a bit
  * outside BLOB_DB_SLOT_F_KNOWN, or a combination the format leaves undefined.
- * DELTA combines with none of TOMBSTONE, INDEXED and SEGMENT; those
+ * DELTA combines with none of TOMBSTONE, INDEXED, SEGMENT and TXN; those
  * combinations stay free for a later feature, so a slot carrying one is
  * foreign like an unknown bit, never data and never rot. */
 #define BLOB_DB_SLOT_FLAGS_UNKNOWN(f)                                          \
 	((((f) & ~(uint8_t)BLOB_DB_SLOT_F_KNOWN) != 0) ||                      \
 	 (((f) & BLOB_DB_SLOT_F_DELTA) &&                                      \
 	  ((f) & (BLOB_DB_SLOT_F_TOMBSTONE | BLOB_DB_SLOT_F_INDEXED |          \
-		  BLOB_DB_SLOT_F_SEGMENT))))
+		  BLOB_DB_SLOT_F_SEGMENT | BLOB_DB_SLOT_F_TXN))))
 
 /* Format features (§4 of the master-log proposal). One registry owns every
  * bit, so two features cannot claim the same slot flag. A slot-flag feature
@@ -128,6 +139,8 @@
  * protected build (§4.3): the store does not get to say it is unprotected. */
 #define BLOB_DB_FEAT_PROTECTED       (1u << 1)
 #define BLOB_DB_FEAT_DELTA           (1u << 2)   /* incompat; DELTA */
+/* Bit 3 is claimed by the volume resize work. */
+#define BLOB_DB_FEAT_TXN             (1u << 4)   /* incompat; TXN */
 
 #define BLOB_DB_SLOT_F_BASE                                                    \
 	(BLOB_DB_SLOT_F_SEALED | BLOB_DB_SLOT_F_TOMBSTONE)
@@ -135,6 +148,7 @@
 #define BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS                                      \
 	(BLOB_DB_SLOT_F_INDEXED | BLOB_DB_SLOT_F_SEGMENT)
 #define BLOB_DB_FEAT_FLAGS_DELTA  BLOB_DB_SLOT_F_DELTA
+#define BLOB_DB_FEAT_FLAGS_TXN    BLOB_DB_SLOT_F_TXN
 BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS & BLOB_DB_SLOT_F_BASE) == 0,
 	     "a feature's slot flags must not overlap the base flags");
 BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_PROTECTED &
@@ -144,13 +158,17 @@ BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_DELTA &
 	      (BLOB_DB_SLOT_F_BASE | BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS |
 	       BLOB_DB_FEAT_FLAGS_PROTECTED)) == 0,
 	     "two features own the same slot flag");
+BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_TXN &
+	      (BLOB_DB_SLOT_F_BASE | BLOB_DB_FEAT_FLAGS_LARGE_PAYLOADS |
+	       BLOB_DB_FEAT_FLAGS_PROTECTED | BLOB_DB_FEAT_FLAGS_DELTA)) == 0,
+	     "two features own the same slot flag");
 
 /* The incompat features this library implements, whether or not a build is
  * configured with them: a store carrying one of them needs a differently
  * configured build, not a newer one. */
 #define BLOB_DB_LIB_INCOMPAT                                                   \
 	(BLOB_DB_FEAT_LARGE_PAYLOADS | BLOB_DB_FEAT_PROTECTED |                 \
-	 BLOB_DB_FEAT_DELTA)
+	 BLOB_DB_FEAT_DELTA | BLOB_DB_FEAT_TXN)
 
 /* What this build knows, writes at format, and requires of a store. */
 #ifdef CONFIG_BLOB_DB_LARGE_PAYLOADS
@@ -168,9 +186,14 @@ BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_DELTA &
 #else
 #define BLOB_DB_BUILD_INCOMPAT_PROT 0u
 #endif
+#if defined(CONFIG_BLOB_DB_TXN)
+#define BLOB_DB_BUILD_INCOMPAT_TXN BLOB_DB_FEAT_TXN
+#else
+#define BLOB_DB_BUILD_INCOMPAT_TXN 0u
+#endif
 #define BLOB_DB_BUILD_INCOMPAT                                                 \
 	(BLOB_DB_BUILD_INCOMPAT_LP | BLOB_DB_BUILD_INCOMPAT_PROT |              \
-	 BLOB_DB_BUILD_INCOMPAT_DELTA)
+	 BLOB_DB_BUILD_INCOMPAT_DELTA | BLOB_DB_BUILD_INCOMPAT_TXN)
 
 /* Protection suite (§4.3), in the header's suite byte: the mode in the low
  * nibble, the slot tag length / 4 in the high one. 0 in an unprotected
@@ -197,6 +220,13 @@ BUILD_ASSERT((BLOB_DB_FEAT_FLAGS_DELTA &
 #define BLOB_DB_NONCE_LEN         12
 #else
 #define BLOB_DB_NONCE_LEN         0
+#endif
+
+/* The transaction number in a slot with the TXN flag. */
+#if defined(CONFIG_BLOB_DB_TXN)
+#define BLOB_DB_TXN_LEN           4
+#else
+#define BLOB_DB_TXN_LEN           0
 #endif
 
 /* Store identity, drawn at format, in every derived key. */
@@ -333,7 +363,9 @@ struct __packed blob_db_master_rec {
 	uint32_t fuses;           /* 36..39  opaque, OR-only (§4.5). FROZEN for
 				   *         major 5: moving it is a new major,
 				   *         or an older build would clear it.  */
-	uint32_t reserved2;       /* 40..43                                     */
+	uint32_t tx_seq;          /* 40..43  transactions (feature TXN): odd =
+				   *         that one is open, even = none is,
+				   *         0 without the feature              */
 	uint32_t crc32;           /* 44..47  CRC32-IEEE over LE32(rot_gen) ‖ [0, 44) */
 };
 BUILD_ASSERT(sizeof(struct blob_db_master_rec) == 48,
@@ -342,6 +374,7 @@ BUILD_ASSERT(offsetof(struct blob_db_master_rec, next_id_hint) == 8, "rec drift"
 BUILD_ASSERT(offsetof(struct blob_db_master_rec, seg_owner) == 24, "rec drift");
 BUILD_ASSERT(offsetof(struct blob_db_master_rec, fuses) == 36,
 	     "the fuse word is frozen at record bytes 36..39 for major 5");
+BUILD_ASSERT(offsetof(struct blob_db_master_rec, tx_seq) == 40, "rec drift");
 BUILD_ASSERT(offsetof(struct blob_db_master_rec, crc32) == 44, "rec drift");
 
 /* A protected record (64 B) puts a MAC where the unprotected CRC was, and the
@@ -399,6 +432,10 @@ BUILD_ASSERT(sizeof(struct blob_db_bucket_hdr) == 16,
  *     AEAD appended   slot_hdr | id | nonce | P[L]       | tag[T] | crc16
  *     AEAD compacted  slot_hdr | id |         P[L]       | tag[T] | crc16
  *
+ * A slot written inside a transaction (flag TXN) has the transaction's number,
+ * 4 bytes LE, right after the id in every form above. It is overhead, not
+ * payload: val_len does not count it. The CRC covers it, and so does the tag.
+ *
  * The CRC tells damage (a torn append, bit rot: fall back to the older slot)
  * from tampering (a CRC that verifies over a tag that does not: -EIO).
  */
@@ -417,6 +454,8 @@ BUILD_ASSERT(sizeof(struct blob_db_slot_hdr) == 4,
 	 BLOB_DB_TAG_LEN + sizeof(uint16_t))
 /* Per-slot overhead of an appended slot, nonce included. */
 #define BLOB_DB_SLOT_OVERHEAD    (BLOB_DB_SLOT_MIN_OVERHEAD + BLOB_DB_NONCE_LEN)
+/* The same for a slot appended inside a transaction: the largest there is. */
+#define BLOB_DB_SLOT_OVERHEAD_MAX (BLOB_DB_SLOT_OVERHEAD + BLOB_DB_TXN_LEN)
 #if !defined(CONFIG_BLOB_DB_PROTECTED)
 BUILD_ASSERT(BLOB_DB_SLOT_OVERHEAD == 14, "slot overhead drift");
 #endif
@@ -516,6 +555,28 @@ BUILD_ASSERT(sizeof(struct blob_db_seg_hdr) == 12,
 void blob_db_lock(void);
 void blob_db_unlock(void);
 
+/* Transactions, for the backends; both with the lock held.
+ *
+ * blob_db_txn_held(): the caller is inside one, where a maintenance call is
+ * refused.
+ *
+ * blob_db_txn_unclosed(): the newest master record says "open". The UBI
+ * backend moves no block meanwhile: a moved master leaves a copy behind that
+ * ends on that record, and UBI may stand the copy back up after the commit. */
+#if defined(CONFIG_BLOB_DB_TXN)
+bool blob_db_txn_held(void);
+bool blob_db_txn_unclosed(void);
+#else
+static inline bool blob_db_txn_held(void)
+{
+	return false;
+}
+static inline bool blob_db_txn_unclosed(void)
+{
+	return false;
+}
+#endif
+
 /* Hooks for the inspection module (CONFIG_BLOB_DB_INSPECT) ---------------
  *
  * blob_db_inspect.c lives outside blob_db.c so that <app/lib/blob_db.h>
@@ -543,6 +604,7 @@ struct blob_db_core_state {
 	uint64_t next_id;
 	uint64_t next_id_hint;
 	uint64_t seg_owner;
+	uint32_t tx_seq;
 };
 
 /* Snapshot of the mount state. */
@@ -558,7 +620,10 @@ struct blob_db_core_slot {
 	uint8_t  flags;
 	uint16_t val_len;
 	size_t   total_size;
-	bool     intact;      /* CRC verifies; a rotten slot is stepped over */
+	bool     undone;      /* CRC verifies, but a transaction that never
+			       * committed wrote it */
+	bool     intact;      /* CRC verifies and no undone transaction wrote it;
+			       * any other slot is stepped over */
 };
 
 /* Parse the slot at buf[off] of a resident bucket image. False at end of log

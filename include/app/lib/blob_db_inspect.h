@@ -41,7 +41,9 @@ struct blob_db_inspect_info {
 	uint16_t n_buckets;       /**< id `i` lives in bucket `i % n_buckets`  */
 	size_t   bucket_capacity; /**< slot-stream bytes per bucket            */
 	size_t   max_payload_len; /**< largest single-slot payload             */
-	size_t   slot_overhead;   /**< per-slot bytes besides the payload      */
+	size_t   slot_overhead;   /**< per-slot bytes besides the payload; a
+				   *   slot written in a transaction has 4
+				   *   more                                    */
 	uint8_t  format_major;    /**< on-flash format this build writes       */
 	uint8_t  format_minor;
 	uint8_t  active_master;   /**< 0 or 1                                  */
@@ -60,6 +62,8 @@ struct blob_db_inspect_info {
 	uint64_t next_id;         /**< what `blob_db_alloc_id()` returns next  */
 	uint64_t next_id_hint;    /**< durable id ceiling on the master        */
 	uint64_t seg_owner;       /**< segmented write in flight; 0 = none     */
+	uint32_t tx_seq;          /**< transaction counter: odd while one is
+				   *   open on flash; 0 = never used one       */
 	bool     wedged;          /**< a torn compaction refuses mutations     */
 };
 
@@ -78,6 +82,9 @@ enum blob_db_inspect_slot_state {
 	BLOB_DB_INSPECT_SUPERSEDED, /**< a later slot shadows it: garbage     */
 	BLOB_DB_INSPECT_TOMBSTONE,  /**< deletion marker: garbage             */
 	BLOB_DB_INSPECT_ROTTEN,     /**< CRC fails, stepped over: garbage     */
+	BLOB_DB_INSPECT_UNDONE,     /**< written by a transaction that never
+				     *   committed and that no rollback could
+				     *   remove yet: garbage                  */
 };
 
 /** @brief One slot of a bucket's log, as `blob_db_inspect_bucket_get()` sees

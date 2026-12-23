@@ -177,7 +177,7 @@ rot_gen[4]          +1 per rotation; the ok sector with the higher one is newer
 peb_size[4]         must equal the device's
 n_buckets[2]        must equal the device's
 rec_size[2]         R; must equal the build's
-incompat[4]         features a reader must know (bit 0: LARGE_PAYLOADS)
+incompat[4]         features a reader must know (listed under **Features**)
 ro_compat[4]        features a writer must know
 compat[4]           features anyone may ignore
 suite[1]            0 = unprotected
@@ -195,7 +195,8 @@ seq_hint[8]         0 unless protected
 seg_owner[8]        the segmented write in flight; 0 = none (§5.6a)
 reserved1[4]        features live in the header only
 fuses[4]            opaque, carried forward unchanged; only a format clears it
-reserved2[4]
+tx_seq[4]           transaction counter: odd = that one is open (§3.8);
+                    0 without the feature TXN
 crc32[4]            CRC32-IEEE over LE32(rot_gen) ‖ bytes [0, 44)
 ```
 
@@ -226,8 +227,10 @@ sector beside an ok one as doubt (§5.1).
 **Features** (§4 of the proposal). `incompat`, `ro_compat` and `compat` replace
 the old major per feature combination. A slot-flag feature is set at format:
 `LARGE_PAYLOADS` (bit 0) owns slot flags `INDEXED` and `SEGMENT`, `DELTA`
-(bit 2) owns slot flag `DELTA` (§3.6), and `PROTECTED` (bit 1) owns slot flag
-bit 4, `COMPACTED` (§3.7). A build writes a feature's flags only into a store
+(bit 2) owns slot flag `DELTA` (§3.6), `PROTECTED` (bit 1) owns slot flag
+bit 4, `COMPACTED` (§3.7), and `TXN` (bit 4) owns slot flag bit 6 and the record
+field `tx_seq` (§3.8). Feature bit 3 is left for the volume-resize proposal
+(PR #135). Slot flag bit 7 is the last free one. A build writes a feature's flags only into a store
 whose headers carry the bit, so a build without the feature may mount a store
 formatted without it. A build refuses a store with an
 `incompat` or `ro_compat` bit it does not know, in any ok header.
@@ -313,7 +316,7 @@ Variable length, write-block aligned (`W = flash_area_align()`):
 struct blob_slot_hdr {           /* 4 B, __packed */
     uint8_t  flags;              /* bit0 SEALED | bit1 TOMBSTONE, plus the
                                     feature flags: bit2 INDEXED, bit3 SEGMENT,
-                                    bit4 reserved (COMPACTED), bit5 DELTA */
+                                    bit4 COMPACTED, bit5 DELTA, bit6 TXN */
     uint8_t  reserved;
     uint16_t val_len;            /* 0..MAX_PAYLOAD_LEN, LE */
 };
@@ -321,6 +324,10 @@ struct blob_slot_hdr {           /* 4 B, __packed */
 
 slot_size(val_len) = round_up(14 + val_len, W)
 ```
+
+A slot with `TXN` has its transaction's number (4 B, LE) between the id and the
+payload (§3.8), and a protected slot has a tag and may have a nonce (§3.7).
+Neither is counted in `val_len`: both follow from the flags.
 
 ### 3.4 End-of-log detection
 
@@ -532,12 +539,88 @@ appended +T+12 B, compacted +T B. Per bucket: +32 B of header. RAM: the uuid,
 the counter, its ceiling and the salt; the keys live in PSA. The payload cap a
 geometry sustains is `(sector − 48)/2 − overhead`, checked at mount as before.
 
+### 3.8 Transactions (`CONFIG_BLOB_DB_TXN`)
+
+On a store formatted with the `incompat` feature `TXN`, a slot written inside a
+transaction carries the flag `TXN` and the transaction's number:
+
+```
+slot        head(12) | txn[4] | [nonce] | payload[L] | [tag] | crc16
+```
+
+The number is in the CRC, and in a protected store in the tag's input, like
+every other clear byte. `TXN` combines with `TOMBSTONE`, `INDEXED`, `SEGMENT`
+and `COMPACTED`. Inside a transaction no delta is written.
+
+Every master record carries `tx_seq`. **Even** means no transaction is open;
+**odd** means number `tx_seq` is. One rule decides which slots exist:
+
+> A slot counts unless its number equals the odd `tx_seq` of the newest master
+> record, and that transaction is not the one this session has open.
+
+```
+begin       nothing is written; the library lock is taken and kept
+1st write   master record, tx_seq = T (odd)
+            slot, flag TXN, number T
+others      slots, flag TXN, number T
+commit      master record, tx_seq = T + 1            the commit point
+            the same record again
+abort       compact every bucket holding a slot of T; record T + 1
+```
+
+- **Undo is removal.** The version before the transaction is still in the
+  bucket, so dropping T's slots brings it back. The slots have to go before the
+  number moves on: after the next commit nothing would tell them from committed
+  ones.
+- **Compaction with T open keeps two versions** of an id: the newest from before
+  T and the newest of T, T's tombstones included. A bucket therefore holds more
+  until the commit, and `update` can return `-ENOSPC` where it would fit outside
+  a transaction. When compaction makes room for a new version of an id, T's
+  earlier version of that id goes, so an `update` never needs room for a third.
+  If the append then fails, the transaction can only be rolled back.
+- **A rollback never fails for room.** What it keeps lay in the bucket before.
+  Through the scratch sector it also needs room for the seal, so inside a
+  transaction no slot starts in the bucket's last bytes, where the seal goes.
+- **The closing record is written twice**, because one rotten record must not
+  undo a commit. After a rotation inside the transaction the other sector still
+  ends on "open", so the second copy rotates into it. Mount does the same for a
+  power cut between the two (§5.1).
+- **The opening record rotates first** when fewer than 8 free records are left,
+  so that a transaction normally opens and closes in one sector and costs no
+  erase of its own.
+- A commit whose records both fail refuses writes until a remount. Either record
+  may have landed, so only the next mount can tell.
+- On UBI, a master block is not relocated while a record says "open". UBI may
+  stand an older copy of a block back up, and that copy would end on "open"
+  after the commit.
+
+A bucket the rollback cannot clean (a flash error, or a foreign slot in it)
+keeps its dead slots. The rule above goes on hiding them, other calls keep
+working, and every begin returns `-EIO` until a mount gets through, or
+`blob_db_erase_all()` or `blob_db_format()` empties the store.
+
+**Limits.**
+
+- *A second fault inside the same transaction.* If the opening record rots and
+  power is cut before that transaction is closed, mount sees no transaction, and
+  the slots it wrote count. Cuts alone are covered, and so are two bad records or
+  a lost master sector while no transaction is open (the proposal's §4).
+- *A torn slot in a protected store.* As outside a transaction, one cut inside a
+  slot in about 65 536 leaves bytes whose CRC matches by chance. The tag then
+  fails, so the slot reads as tampered: it is kept, and its id answers `-EIO`.
+- *An attacker who writes the flash.* Without the key no closing record can be
+  forged, and a changed number fails the slot's tag. But damaged records are
+  read in favour of a commit (§5.1), so cutting power inside a transaction and
+  then damaging its records makes the part already written stay.
+
 ## 4. Slot semantics — latest wins
 
 A bucket is an append-only log of operations on the ids hashing to it.
 Multiple slots may exist for one id (rebinds, tombstone); `get` takes the
 **last** matching slot in append order; a trailing TOMBSTONE means dead
-(`-ENOENT`). Compaction (§5.6) leaves at most one live slot per id.
+(`-ENOENT`). Compaction (§5.6) leaves at most one live slot per id, or two
+while a transaction is open. A slot of a transaction that was not committed is
+passed over as if it were not there (§3.8).
 
 ## 5. Algorithms
 
@@ -564,14 +647,44 @@ doubt = the slot just below end fails
 if scratch is sealed: restore the bucket its image names; erase scratch  # §6.1
 if doubt:
     max_id_seen = next_id - 1
-    for bid in [0..N): walk slots: max_id_seen = max(max_id_seen, slot.id)
+    for bid in [0..N): walk slots: a slot whose id, or transaction number,
+        would raise its maximum counts only if it verifies
     next_id = max(next_id, max_id_seen + 1)               # RAM only
+settle a transaction the record says is open              # below, §3.8
 if the ok headers disagree on features,                  # a half-done upgrade
    or an ok header's cap is below the build's: rotate (up to twice)   # D21
 if doubt and no rotation yet:
-    other sector bad, fell back, or damage: rotate        # rewrites the other sector
+    other sector bad, fell back, or damage,
+       or it ends on an open transaction: rotate          # rewrites the other sector
     else: append one record                               # the last record verifies again
+if the last closing record has no second copy:            # §3.8
+    rotate if the other sector ends on an open transaction; append one
 ```
+
+**The scan believes only slots that verify.** The walk steps by the header
+alone, and a power cut can leave a header whole and the id behind it half
+written, which reads as a number near 2^64. So a slot has to pass its CRC (and
+its tag, in a protected store) before it raises the counter. On a store whose
+ids are all below the ceiling no slot is checked.
+
+**Settling a transaction.** With `tx_seq` from the adopted record:
+
+1. *Odd, followed by two or more bad records:* committed. A cut tears only the
+   last record, and the mount after it writes no other before the rollback is
+   done, so the first bad one was whole once: the closing record.
+2. *The scan found a verified slot with a higher number:* every transaction up
+   to that number is closed, and `tx_seq` moves past it. The master that said so
+   is what was lost. Undoing a closed transaction could lose ids whose older
+   versions compaction has already dropped.
+3. *Odd otherwise:* roll it back (§3.8), one pass over the slot headers and one
+   compaction per bucket it wrote to, before mount returns. A cut in between
+   leaves the record odd, and the next mount starts over.
+
+A committed transaction whose closing record stands only once gets its second
+copy here. If the other sector still ends on that transaction's "open", which
+takes a rotation inside it and a power cut between the two closing records, the
+copy goes there: losing the active sector later would otherwise leave "open" as
+the newest record, and undo the commit.
 
 Every record carries the highest ceiling saved so far, and `alloc_id` saves a
 ceiling before handing out any id at or above it, so the newest record that
@@ -1007,6 +1120,17 @@ could not reach (a build with a larger payload cap, or a stride the walk lost),
 so compaction refuses with `-EIO` and drops nothing. A foreign slot at the stop
 refuses it with `-ENOTSUP` (§3.4).
 
+### 6.3 Transaction crash table
+
+| Crash during | Mount sees | Outcome |
+|---|---|---|
+| the opening record | the old even `tx_seq`, or a torn record | nothing was written yet |
+| any write inside, compactions included | odd `tx_seq` | rolled back to the state before begin |
+| the first closing record | odd `tx_seq`, at most one bad record after it | rolled back; commit had not returned |
+| the second closing record, or before it | even `tx_seq`, once | committed; mount writes the second copy, into the other sector if that one ends on "open" |
+| a rollback, at abort or at mount | odd `tx_seq`, fewer slots of T | rolled back, starting over |
+| the record that ends a rollback | odd `tx_seq`, no slot of T | nothing left to remove; the record is written again |
+
 ## 7. Kconfig
 
 ```
@@ -1027,6 +1151,7 @@ BLOB_DB_MAX_OBJECT_LEN         int, default 131072   # validated at mount
 BLOB_DB_MAX_SEGMENTS           int, default 128      # 16 B of .bss each
 BLOB_DB_SEGMENT_LEN            int, default 0        # 0 = sector/4, clamped
 BLOB_DB_MULTI                  bool, default n   # batch ops (§5.8, contract D6)
+BLOB_DB_TXN                    bool, default n   # transactions (§3.8), feature TXN
 BLOB_DB_INSPECT                bool, default n   # blob_db_inspect.h (§5.7a)
 BLOB_DB_SHELL                  bool, depends on SHELL, select INSPECT
 module = BLOB_DB (standard LOG pattern)
@@ -1061,6 +1186,7 @@ for headers), `<zephyr/logging/log.h>`.
 | Crash mid-compaction | the scratch seal (§6.1); ids unaffected |
 | Crash mid-master record or rotation | the previous record stands; mount doubts, scans and writes once (§6.0) |
 | Bit corruption in a slot | CRC catches it; **only that slot** is unreachable — the header-driven walk steps over it (§3.4) and the next compaction drops it. Readers fall back to the newest intact slot for the id |
+| Crash inside a transaction | mount removes its slots, then closes it (§3.8, §5.1); its ids are not issued again |
 | Partition full | `update` returns `-ENOSPC` after attempting compaction of the target bucket |
 | One bucket overflows | as above, per-bucket; round-robin allocation keeps fill uniform, so buckets fill together |
 | Id space exhaustion | 2⁶⁴ allocations ≈ 5800 years at 100 M/s — not reachable |
@@ -1101,6 +1227,12 @@ draft implementation and will be reworked against the final API; the
     over a mixed set (present, missing, dead ids) — per-element results
     match the scalar path, array not reordered, and a large batch reads each
     bucket at most once (assert read count ≤ N)
+17. transactions (`src/txn.c`, `*.txn*`): power cut at every write of a commit,
+    an abort, a commit that compacts, a commit that rotates, and the mount that
+    undoes one, each checked against a model; a random history with cuts;
+    nesting, refused calls, a waiting thread, room, failed records and failed
+    erases; rotten closing records; in a protected store, no nonce used twice
+    and forged numbers refused (`src/protect.c`)
 
 ## 12. End-to-end verification
 

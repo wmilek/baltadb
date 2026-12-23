@@ -37,8 +37,14 @@ static const uint8_t BUCKET_MAGIC[4] = { 'B', 'D', 'B', 'H' };
 static const uint8_t SCRATCH_MAGIC[4] = { 'B', 'D', 'S', 'L' };
 
 /* Forward declarations (compaction helpers live below blob_db_mount). */
+#if defined(CONFIG_BLOB_DB_TXN)
+static int txn_recover(uint32_t max_txn, uint16_t bad);
+static bool txn_other_open(uint8_t other, uint32_t rot_gen);
+static void txn_recover_pair(bool rotate);
+static int txn_window_open(void);
+#endif
 static int recover_compaction(void);
-static int compact_bucket(uint16_t bid);
+static int compact_bucket(uint16_t bid, uint64_t replacing);
 static int persist_next_id_hint(void);
 static int bind_root_empty(void);
 static int invalidate_buckets(int skip_bid);
@@ -57,12 +63,18 @@ BUILD_ASSERT(sizeof(struct slot_head) == 12, "slot_head layout drift");
 
 /* Slot layout -------------------------------------------------------------
  *
- *     slot_head (12) | [nonce] | payload[val_len] | [tag] | crc16 | pad
+ *     slot_head (12) | [txn] | [nonce] | payload[val_len] | [tag] | crc16 | pad
  *
- * The nonce is stored only by an appended AEAD slot, the tag only in a
- * protected store; both are zero-length otherwise, so an unprotected slot is
- * byte for byte what it always was. The size comes from flags and val_len
- * alone, so the walk still strides without reading a payload. */
+ * The transaction number is stored only by a slot written inside one, the
+ * nonce only by an appended AEAD slot, the tag only in a protected store; all
+ * are zero-length otherwise, so an unprotected slot is byte for byte what it
+ * always was. The size comes from flags and val_len alone, so the walk still
+ * strides without reading a payload. */
+
+static inline size_t slot_txn_len(uint8_t flags)
+{
+	return (flags & BLOB_DB_SLOT_F_TXN) ? BLOB_DB_TXN_LEN : 0;
+}
 
 static inline size_t slot_nonce_len(uint8_t flags)
 {
@@ -72,14 +84,15 @@ static inline size_t slot_nonce_len(uint8_t flags)
 /* Bytes before the CRC, which covers all of them. */
 static inline size_t slot_crc_off(uint8_t flags, uint16_t val_len)
 {
-	return sizeof(struct slot_head) + slot_nonce_len(flags) + val_len +
-	       BLOB_DB_TAG_LEN;
+	return sizeof(struct slot_head) + slot_txn_len(flags) +
+	       slot_nonce_len(flags) + val_len + BLOB_DB_TAG_LEN;
 }
 
 /* Offset of the payload within the slot. */
 static inline size_t slot_payload_off(uint8_t flags)
 {
-	return sizeof(struct slot_head) + slot_nonce_len(flags);
+	return sizeof(struct slot_head) + slot_txn_len(flags) +
+	       slot_nonce_len(flags);
 }
 
 /* AEAD: the leading bytes of the payload kept in the clear and authenticated
@@ -117,9 +130,9 @@ struct bucket_scan {
 static int read_bucket_hdr(uint16_t bid, bool mac, bool *valid);
 static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 			   struct bucket_scan *out);
+static int slot_verify(uint16_t bid, const struct bucket_scan *sc, void *dst);
 static int slot_crc_ok_on_flash(uint16_t bid, off_t off,
 				const struct slot_head *sh, bool *ok);
-static int slot_verify(uint16_t bid, const struct bucket_scan *sc, void *dst);
 static int find_live_slot(uint16_t bid, uint64_t id, struct bucket_scan *sc,
 			  void *dst);
 
@@ -170,7 +183,7 @@ static uint8_t __aligned(4) g_cbuf[BLOB_DB_SECTOR_BUF_MAX];
  * accepts is a power of two no larger than BLOB_DB_MAX_WRITE_ALIGN, so
  * slot_size_for() never rounds past this. */
 #define BLOB_DB_SLOT_BUF_MAX                                                   \
-	ROUND_UP(BLOB_DB_SLOT_OVERHEAD + CONFIG_BLOB_DB_MAX_PAYLOAD_LEN,       \
+	ROUND_UP(BLOB_DB_SLOT_OVERHEAD_MAX + CONFIG_BLOB_DB_MAX_PAYLOAD_LEN,   \
 		 BLOB_DB_MAX_WRITE_ALIGN)
 
 /* Where append_slot2() assembles a slot before its single write. Its own
@@ -217,6 +230,21 @@ static struct {
 	uint64_t  next_id;         /* RAM: next id alloc_id will hand out */
 	uint64_t  next_id_hint;    /* durable leading ceiling (see internal.h) */
 	uint64_t  seg_owner;       /* segmented write in flight; 0 = none */
+	uint32_t  tx_seq;          /* odd: that transaction is open on flash */
+#if defined(CONFIG_BLOB_DB_TXN)
+	uint32_t  tx_last;         /* tx_seq of the active sector's last record */
+	uint8_t   tx_copies;       /* records in a row carrying it, up to 2 */
+	bool      txn_open;        /* tx_seq is odd and this session's: its
+				    * slots count */
+	uint32_t  txn_rot_gen;     /* rot_gen behind the opening record */
+	uint16_t  txn_depth;       /* begins not yet ended: g_lock is held once
+				    * for each */
+	bool      txn_doomed;      /* it can only be rolled back */
+	uint8_t   txn_torn;        /* TXN_TORN_*: what the running call has
+				    * half done */
+	bool      txn_stuck;       /* a rollback could not remove every slot:
+				    * tx_seq stays odd, and nothing may begin */
+#endif
 	bool      wedged;          /* a torn compaction makes further writes unsafe */
 	bool      preformat;       /* backend wants fresh buckets formatted ahead */
 	uint16_t  maint_start;     /* first bucket blob_db_maintain() looks at */
@@ -265,10 +293,130 @@ static inline size_t slot_size_of(uint8_t flags, uint16_t val_len)
 	return (base + a - 1) & ~(a - 1);
 }
 
-/* Size of a slot this build appends. */
+/* Transactions -----------------------------------------------------------
+ *
+ * tx_seq in the newest master record says whether a transaction is open, and
+ * a slot written inside one carries its number. A slot counts unless its
+ * number is the odd tx_seq on flash and that transaction is not the one this
+ * session has open:
+ *
+ *     first append   record tx_seq = T (odd), then slots numbered T
+ *     commit         record tx_seq = T + 1, twice: one rotten record must not
+ *                    undo what was reported committed
+ *     rollback       compact every bucket holding a slot of T, which drops
+ *                    them, then record T + 1. At abort, or at the mount after
+ *                    a power cut
+ *
+ * While T is open, compaction keeps what a rollback would bring back: a slot
+ * of T supersedes no slot written before it (slot_superseded()).
+ *
+ * See doc/proposals/2026-12-23-blob-db-transactions.md; the rules here are
+ * the ones its crash model checks. */
+
+#define TXN_TORN_REPLACED BIT(0) /* compaction dropped the id's version in T
+				  * to make room, and the new one is not in */
+#define TXN_TORN_SEGMENTS BIT(1) /* a segmented object is part written */
+
+/* Whether the caller is inside a transaction. */
+static inline bool in_txn(void)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	return st.txn_depth > 0;
+#else
+	return false;
+#endif
+}
+
+/* Whether slots numbered tx_seq are this session's own. */
+static inline bool txn_is_open(void)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	return st.txn_open;
+#else
+	return false;
+#endif
+}
+
+/* Whether flash may hold slots that do not count: tx_seq's, left by a power
+ * cut or by a rollback that failed. */
+static inline bool txn_is_dead(void)
+{
+	return IS_ENABLED(CONFIG_BLOB_DB_TXN) && (st.tx_seq & 1) != 0 &&
+	       !txn_is_open();
+}
+
+/* What a mutation inside a transaction that can only be rolled back returns;
+ * 0 anywhere else. */
+static inline int txn_refuse(void)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	return (st.txn_depth > 0 && st.txn_doomed) ? -ECANCELED : 0;
+#else
+	return 0;
+#endif
+}
+
+/* The transaction can only be rolled back from here on. */
+static inline void txn_doom(void)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	if (st.txn_depth > 0 && !st.txn_doomed) {
+		LOG_WRN("transaction %u: a call was left half done; it can only "
+			"be rolled back", st.tx_seq);
+		st.txn_doomed = true;
+	}
+#endif
+}
+
+static inline void txn_torn_set(uint8_t what)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	st.txn_torn |= what;
+#else
+	ARG_UNUSED(what);
+#endif
+}
+
+static inline void txn_torn_clear(uint8_t what)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	st.txn_torn &= (uint8_t)~what;
+#else
+	ARG_UNUSED(what);
+#endif
+}
+
+/* The end of every mutating call, with its result: one that failed with an
+ * object half written leaves nothing a commit could keep. */
+static inline int txn_settle(int rc)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	if (st.txn_torn != 0) {
+		st.txn_torn = 0;
+		txn_doom();
+	}
+#endif
+	return rc;
+}
+
+/* The flag of a slot appended now. */
+static inline uint8_t slot_txn_flag(void)
+{
+	return in_txn() ? BLOB_DB_SLOT_F_TXN : 0;
+}
+
+/* Size of a slot this build appends now. */
 static inline size_t slot_size_for(uint16_t val_len)
 {
-	return slot_size_of(0, val_len);
+	return slot_size_of(slot_txn_flag(), val_len);
+}
+
+/* Size of the longest slot this store can hold. */
+static inline size_t slot_size_max(void)
+{
+	return slot_size_of((st.incompat & BLOB_DB_FEAT_TXN) ?
+			    BLOB_DB_SLOT_F_TXN : 0,
+			    CONFIG_BLOB_DB_MAX_PAYLOAD_LEN);
 }
 
 static inline off_t peb_offset(uint16_t peb)
@@ -551,6 +699,9 @@ static int master_accept(uint8_t slot, const struct blob_db_master_hdr *h)
 	} else if (missing & BLOB_DB_FEAT_DELTA) {
 		what = "DELTA, which this build is configured without "
 		       "(CONFIG_BLOB_DB_DELTA)";
+	} else if (missing & BLOB_DB_FEAT_TXN) {
+		what = "TXN, which this build is configured without "
+		       "(CONFIG_BLOB_DB_TXN)";
 	} else if (h->ro_compat & ~BLOB_DB_BUILD_RO_COMPAT) {
 		/* No read-only mount yet: refused like incompat (§4.1). */
 		what = "a ro_compat feature this build does not know";
@@ -590,11 +741,13 @@ static int master_accept(uint8_t slot, const struct blob_db_master_hdr *h)
 
 /* What a sector's record log holds (§3.5): end is one past the last slot that
  * is not fully erased, newest the newest record below it that verifies
- * (-1: none), and tail_bad whether the slot just below end fails. */
+ * (-1: none), and bad how many written slots above that one fail. twice says
+ * whether the good record before the newest carries the same tx_seq. */
 struct master_log {
 	uint16_t end;
 	int      newest;
-	bool     tail_bad;
+	uint16_t bad;
+	bool     twice;
 	struct blob_db_master_rec rec;
 };
 
@@ -670,7 +823,8 @@ static int master_log_load(uint8_t slot, uint32_t rot_gen,
 	}
 	log->end = lo;
 	log->newest = -1;
-	log->tail_bad = false;
+	log->bad = 0;
+	log->twice = false;
 	for (int i = (int)log->end - 1; i >= 0; i--) {
 		rc = master_slot_read(slot, (uint16_t)i);
 		if (rc < 0) {
@@ -681,10 +835,23 @@ static int master_log_load(uint8_t slot, uint32_t rot_gen,
 			log->newest = i;
 			break;
 		}
-		if (i == (int)log->end - 1) {
-			log->tail_bad = true;
+		log->bad++;
+	}
+#if defined(CONFIG_BLOB_DB_TXN)
+	/* Only a store that has run a transaction asks (txn_recover_pair()). */
+	for (int i = log->newest - 1; i >= 0 && log->rec.tx_seq != 0; i--) {
+		struct blob_db_master_rec prev;
+
+		rc = master_slot_read(slot, (uint16_t)i);
+		if (rc < 0) {
+			return rc;
+		}
+		if (master_rec_ok(slot, rot_gen, g_bbuf, (uint16_t)i, &prev)) {
+			log->twice = prev.tx_seq == log->rec.tx_seq;
+			break;
 		}
 	}
+#endif
 	return 0;
 }
 
@@ -707,6 +874,7 @@ static void master_rec_fill(struct blob_db_master_rec *r)
 #endif
 	r->seg_owner    = st.seg_owner;
 	r->fuses        = st.fuses;
+	r->tx_seq       = st.tx_seq;
 }
 
 /* Lay record @p r out in @p buf (st.rec_size bytes): body, then the CRC, or,
@@ -834,10 +1002,12 @@ static int master_rotate(struct blob_db_master_rec *r)
 static int master_commit_how(bool force_rotate)
 {
 	struct blob_db_master_rec r;
+	const bool rotate = force_rotate || st.log_failed ||
+			    st.log_next >= st.log_cap;
 	int rc;
 
 	master_rec_fill(&r);
-	if (force_rotate || st.log_failed || st.log_next >= st.log_cap) {
+	if (rotate) {
 		rc = master_rotate(&r);
 	} else {
 		uint8_t __aligned(4) buf[BLOB_DB_MASTER_REC_MAX];
@@ -864,6 +1034,10 @@ static int master_commit_how(bool force_rotate)
 		st.next_id_hint = r.next_id_hint;
 #if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
 		st.seq_hint = r.seq_hint;
+#endif
+#if defined(CONFIG_BLOB_DB_TXN)
+		st.tx_copies = (!rotate && r.tx_seq == st.tx_last) ? 2 : 1;
+		st.tx_last = r.tx_seq;
 #endif
 	}
 	return rc;
@@ -922,6 +1096,7 @@ static int master_format(void)
 	st.next_id       = 2;
 	st.seg_owner     = 0;
 	st.fuses         = 0;
+	st.tx_seq        = 0;
 	st.incompat      = BLOB_DB_BUILD_INCOMPAT;
 	st.ro_compat     = BLOB_DB_BUILD_RO_COMPAT;
 	st.compat        = 0;
@@ -943,6 +1118,12 @@ static int master_format(void)
 	st.next_id_hint  = r.next_id_hint;
 #if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
 	st.seq_hint      = r.seq_hint;
+#endif
+#if defined(CONFIG_BLOB_DB_TXN)
+	st.tx_last       = 0;
+	st.tx_copies     = 1;
+	st.txn_open      = false;
+	st.txn_stuck     = false;
 #endif
 	return 0;
 }
@@ -1027,11 +1208,11 @@ static bool compacted_nonce(const uint8_t *cbase, off_t off, uint8_t *nonce)
 
 /* Bucket scan ----------------------------------------------------------- */
 
-/* Whether the id in the head of the slot at @p off of bucket @p bid can be
- * believed: the slot verifies, and in a protected store is authentic. The
+/* Whether the numbers in the head of the slot at @p off of bucket @p bid can
+ * be believed: the slot verifies, and in a protected store is authentic. The
  * unwritten bytes of an id a power cut tore read 0xff, so believing one that
  * does not verify takes the id counter to the end of its range. Only a slot
- * that would raise the counter past the master's is asked, which takes a lost
+ * that would raise a counter past the master's is asked, which takes a lost
  * record or a torn slot, so mount seldom pays for the read. Stages the slot in
  * g_bbuf. */
 static int scan_slot_ok(uint16_t bid, off_t off,
@@ -1053,7 +1234,7 @@ static int scan_slot_ok(uint16_t bid, off_t off,
 	return (rc == -EBADMSG || rc == -EACCES) ? 0 : rc;
 }
 
-static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
+static int scan_bucket(uint16_t bid, uint64_t *max_id_inout, uint32_t *max_txn)
 {
 	const off_t base = peb_offset(BLOB_DB_FIRST_BUCKET + bid);
 
@@ -1123,9 +1304,26 @@ static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
 			return rc;
 		}
 
+		/* A transaction's number is a counter like the id, and was
+		 * recorded before it was used. */
+		uint32_t txn = 0;
+
+		if (slot_txn_len(shdr.flags) > 0 &&
+		    !BLOB_DB_SLOT_FLAGS_UNKNOWN(shdr.flags)) {
+			uint8_t no[sizeof(txn)];
+
+			rc = blob_db_store_read(base + cursor +
+						(off_t)sizeof(struct slot_head),
+						no, sizeof(no));
+			if (rc < 0) {
+				return rc;
+			}
+			txn = sys_get_le32(no);
+		}
+
 		/* All ids (live or tombstoned) count toward the high-water mark:
 		 * a tombstoned id was once assigned and must not be re-issued. */
-		if (id > *max_id_inout) {
+		if (id > *max_id_inout || txn > MAX(*max_txn, st.tx_seq)) {
 			bool ok;
 
 			rc = scan_slot_ok(bid, cursor, &shdr, id, &ok);
@@ -1133,7 +1331,8 @@ static int scan_bucket(uint16_t bid, uint64_t *max_id_inout)
 				return rc;
 			}
 			if (ok) {
-				*max_id_inout = id;
+				*max_id_inout = MAX(*max_id_inout, id);
+				*max_txn = MAX(*max_txn, txn);
 			}
 		}
 
@@ -1273,7 +1472,7 @@ static int store_open_and_validate(bool discard)
 	{
 		const size_t sustainable =
 			(st.peb_size - BLOB_DB_BUCKET_DATA_OFF) / 2 -
-			BLOB_DB_SLOT_OVERHEAD;
+			BLOB_DB_SLOT_OVERHEAD_MAX;
 
 		if (CONFIG_BLOB_DB_MAX_PAYLOAD_LEN > sustainable) {
 			LOG_ERR("CONFIG_BLOB_DB_MAX_PAYLOAD_LEN=%u exceeds the "
@@ -1300,6 +1499,13 @@ static int mount_impl(void)
 
 	IDX_INVALIDATE();
 	st.wedged = false;   /* recovery below re-establishes a safe state */
+	st.tx_seq = 0;
+#if defined(CONFIG_BLOB_DB_TXN)
+	st.txn_open = false;
+	st.txn_stuck = false;
+	st.txn_doomed = false;
+	st.txn_torn = 0;
+#endif
 
 	int rc = store_open_and_validate(false);
 
@@ -1473,7 +1679,7 @@ static int mount_impl(void)
 				peb_offset(BLOB_DB_MASTER_B_SECTOR));
 
 		end_by_rotation = fell_back || c[other] != MASTER_OK || damage;
-		scan_ids = end_by_rotation || log.tail_bad;
+		scan_ids = end_by_rotation || log.bad > 0;
 
 		st.active_master = (uint8_t)active;
 		st.rot_gen = h[active].rot_gen;
@@ -1484,6 +1690,11 @@ static int mount_impl(void)
 		st.next_id = log.rec.next_id_hint;   /* ceiling is authoritative */
 		st.seg_owner = log.rec.seg_owner;
 		st.fuses = log.rec.fuses;
+#if defined(CONFIG_BLOB_DB_TXN)
+		st.tx_seq = log.rec.tx_seq;
+		st.tx_last = log.rec.tx_seq;
+		st.tx_copies = log.twice ? 2 : 1;
+#endif
 #if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
 		/* Resume at the ceiling: nothing at or above it was used. */
 		st.seq_hint = log.rec.seq_hint;
@@ -1512,11 +1723,13 @@ static int mount_impl(void)
 	 * next mount the ceiling is safe, so it comes after the scan: written
 	 * first, a cut during the scan would leave a clean-looking master
 	 * whose ceiling was never checked. */
+	uint32_t max_txn = 0;
+
 	if (scan_ids) {
 		uint64_t max_id = (st.next_id == 0) ? 0 : (st.next_id - 1);
 
 		for (uint16_t bid = 0; bid < st.n_buckets; bid++) {
-			rc = scan_bucket(bid, &max_id);
+			rc = scan_bucket(bid, &max_id, &max_txn);
 			if (rc < 0) {
 				LOG_ERR("scan_bucket(%u): %d", bid, rc);
 				goto err_close;
@@ -1529,6 +1742,18 @@ static int mount_impl(void)
 			st.next_id = max_id + 1;
 		}
 	}
+
+#if defined(CONFIG_BLOB_DB_TXN)
+	/* Undo a transaction the power cut left open. After the scan, whose
+	 * highest number it needs, and before anything is read or appended:
+	 * its slots must be gone before a record says it is closed. */
+	if (active >= 0) {
+		rc = txn_recover(max_txn, log.bad);
+		if (rc < 0) {
+			goto err_close;
+		}
+	}
+#endif
 
 	/* A half-done upgrade: one ok header has a feature bit the other
 	 * lacks. Rotations write the union (st's sets), so at most two make
@@ -1579,14 +1804,31 @@ static int mount_impl(void)
 		rotated = true;
 	}
 
+	/* The other sector may still say that a closed transaction is open.
+	 * Asked before any record is written below. */
+	bool other_open = false;
+
+#if defined(CONFIG_BLOB_DB_TXN)
+	other_open = active >= 0 && !rotated && c[!active] == MASTER_OK &&
+		     txn_other_open(!active, h[!active].rot_gen);
+#endif
+
 	/* End the doubt before returning, so the next mount does not scan
 	 * again (§3.5): otherwise it would last until the next rotation. */
 	if (scan_ids && !rotated) {
-		rc = end_by_rotation ? master_commit_rotate() : master_commit();
+		rc = (end_by_rotation || other_open) ? master_commit_rotate()
+						     : master_commit();
 		if (rc < 0) {
 			goto err_close;
 		}
+		other_open = false;
 	}
+
+#if defined(CONFIG_BLOB_DB_TXN)
+	if (active >= 0) {
+		txn_recover_pair(other_open);
+	}
+#endif
 
 	/* Root-always-exists invariant (see @blob_db_root in blob_db.h): if the
 	 * store predates this invariant — an older format where nobody bound
@@ -1882,13 +2124,23 @@ struct slot_view {
 	uint8_t  flags;
 	uint16_t val_len;
 	size_t   total_size;
+	bool     mine;        /* written by the transaction this session has open */
+	bool     undone;      /* written by one that never committed: not intact,
+			       * although its CRC verifies */
 };
+
+/* The transaction number of the slot at @p slot, which has the TXN flag. */
+static inline uint32_t slot_txn_no(const uint8_t *slot)
+{
+	return sys_get_le32(slot + sizeof(struct slot_head));
+}
 
 /* Size the slot at buf[off] from its header, as scan_bucket_for() does. False
  * where the header cannot be trusted to size it: the end of the log (§3.4 of
- * l1_bucketlog.md). Otherwise *intact says whether its CRC verifies. A slot
- * that is not intact is stepped over, never served, kept or counted, so one
- * rotten slot does not hide the slots after it. */
+ * l1_bucketlog.md). Otherwise *intact says whether its CRC verifies and no
+ * undone transaction wrote it. A slot that is not intact is stepped over,
+ * never served, kept or counted, so one rotten slot does not hide the slots
+ * after it. */
 static bool slot_walk_at(const uint8_t *buf, off_t off, struct slot_view *out,
 			 bool *intact)
 {
@@ -1930,11 +2182,28 @@ static bool slot_walk_at(const uint8_t *buf, off_t off, struct slot_view *out,
 	memcpy(&stored, buf + off + crc_off, sizeof(stored));
 	*intact = crc16_ccitt(0xffff, buf + off, crc_off) == stored;
 
+	const bool unclosed = *intact && slot_txn_len(shdr->flags) > 0 &&
+			      (st.tx_seq & 1) != 0 &&
+			      slot_txn_no(buf + off) == st.tx_seq;
+
+	out->mine   = unclosed && txn_is_open();
+	out->undone = unclosed && !txn_is_open();
+	*intact     = *intact && !out->undone;
+
 	out->id         = id;
 	out->flags      = shdr->flags;
 	out->val_len    = shdr->val_len;
 	out->total_size = ssz;
 	return true;
+}
+
+/* Where the CRC of a foreign slot sits. It is sized as appended, because its
+ * flags are not ours to read, but for TXN: in every build that flag means a
+ * number after the id. */
+static inline size_t slot_foreign_crc_off(const struct blob_db_slot_hdr *hdr)
+{
+	return slot_crc_off(0, hdr->val_len) +
+	       ((hdr->flags & BLOB_DB_SLOT_F_TXN) ? sizeof(uint32_t) : 0);
 }
 
 /* Whether a slot header at @p off is one a build with more slot flags than
@@ -1954,7 +2223,8 @@ static bool slot_foreign_head(const struct blob_db_slot_hdr *hdr, off_t off)
 	return hdr->flags != 0xff && (hdr->flags & BLOB_DB_SLOT_F_SEALED) &&
 	       BLOB_DB_SLOT_FLAGS_UNKNOWN(hdr->flags) &&
 	       hdr->val_len <= CONFIG_BLOB_DB_MAX_PAYLOAD_LEN &&
-	       off + (off_t)slot_size_for(hdr->val_len) <= (off_t)st.peb_size;
+	       off + (off_t)ROUND_UP(slot_foreign_crc_off(hdr) + sizeof(uint16_t),
+				     st.write_align) <= (off_t)st.peb_size;
 }
 
 /* Whether the slot at buf[off] of a resident bucket image, where a walk
@@ -1972,9 +2242,7 @@ static bool slot_foreign_at(const uint8_t *buf, off_t off)
 		return false;
 	}
 
-	/* A foreign slot is sized as appended: its flags are not ours to read
-	 * (slot_foreign_head()). */
-	const size_t crc_off = slot_crc_off(0, shdr->val_len);
+	const size_t crc_off = slot_foreign_crc_off(shdr);
 	uint16_t stored;
 
 	memcpy(&stored, buf + off + crc_off, sizeof(stored));
@@ -2005,16 +2273,20 @@ static bool slot_view_at(const uint8_t *buf, off_t off, struct slot_view *out)
 
 /* Whether an intact slot later in the log carries the same id as @p sv at
  * @p off. A rotten slot supersedes nothing: readers fall back past it to the
- * newest intact one, and that is the slot to keep. */
+ * newest intact one, and that is the slot to keep.
+ *
+ * With @p keep_undo, asked by compaction, a slot of the open transaction does
+ * not supersede one written before it: a rollback brings that one back. */
 static bool slot_superseded(const uint8_t *buf, off_t off,
-			    const struct slot_view *sv)
+			    const struct slot_view *sv, bool keep_undo)
 {
 	off_t scan = off + (off_t)sv->total_size;
 	struct slot_view future;
 	bool intact;
 
 	while (slot_walk_at(buf, scan, &future, &intact)) {
-		if (intact && future.id == sv->id) {
+		if (intact && future.id == sv->id &&
+		    !(keep_undo && future.mine && !sv->mine)) {
 			return true;
 		}
 		scan += future.total_size;
@@ -2029,9 +2301,10 @@ static int read_bucket(uint16_t bid, uint8_t *buf)
 
 /* Slot protection ---------------------------------------------------------
  *
- *   AUTH  tag = CMAC_T(K_slot, slot_head || payload)
+ *   AUTH  tag = CMAC_T(K_slot, slot_head || [txn] || payload)
  *   AEAD  CCM_T(K_slot, nonce, AAD = every clear byte before the ciphertext
- *         -- slot_head, a stored nonce, a segment's clear prefix -- payload)
+ *         -- slot_head, a transaction number, a stored nonce, a segment's
+ *         clear prefix -- payload)
  *
  * The CRC is computed after the tag, over everything before it. -EACCES from
  * these means "does not authenticate"; the caller reports tampering.
@@ -2039,7 +2312,7 @@ static int read_bucket(uint16_t bid, uint8_t *buf)
 
 #if defined(CONFIG_BLOB_DB_PROTECTED)
 /* Verify, and in AEAD decrypt, the slot whose head is @p head and whose
- * remaining bytes -- [nonce] || payload || tag -- are at @p body.
+ * remaining bytes -- [txn] || [nonce] || payload || tag -- are at @p body.
  *
  * @p cnonce is a COMPACTED slot's derived nonce, NULL where there is none.
  * The payload, in the clear, goes to @p out, which may be @p body itself or
@@ -2047,25 +2320,27 @@ static int read_bucket(uint16_t bid, uint8_t *buf)
 static int slot_open(const struct slot_head *head, const uint8_t *body,
 		     const uint8_t *cnonce, uint8_t *out)
 {
+	const uint8_t flags = head->hdr.flags;
 	const uint16_t len = head->hdr.val_len;
+	/* The payload's place in body. */
+	const size_t po = slot_payload_off(flags) - sizeof(*head);
 	int rc;
 
 #if defined(CONFIG_BLOB_DB_PROTECT_AUTH)
 	ARG_UNUSED(cnonce);
 
 	const struct blob_db_iov iov[] = {
-		{ head, sizeof(*head) }, { body, len },
+		{ head, sizeof(*head) }, { body, po + len },
 	};
 
-	rc = blob_db_slot_mac_verify(iov, ARRAY_SIZE(iov), body + len);
-	if (rc == 0 && out != NULL && out != body && len > 0) {
-		memmove(out, body, len);
+	rc = blob_db_slot_mac_verify(iov, ARRAY_SIZE(iov), body + po + len);
+	if (rc == 0 && out != NULL && out != body + po && len > 0) {
+		memmove(out, body + po, len);
 	}
 #else
-	const uint8_t flags = head->hdr.flags;
-	const size_t nlen = slot_nonce_len(flags);
 	const size_t clear = slot_clear_len(flags, len);
-	const uint8_t *nonce = nlen ? body : cnonce;
+	const uint8_t *nonce = slot_nonce_len(flags)
+				       ? body + slot_txn_len(flags) : cnonce;
 	uint8_t clear_copy[16];
 
 	BUILD_ASSERT(sizeof(clear_copy) >= sizeof(struct blob_db_seg_hdr),
@@ -2074,15 +2349,15 @@ static int slot_open(const struct slot_head *head, const uint8_t *body,
 	if (nonce == NULL) {
 		return -EACCES;
 	}
-	memcpy(clear_copy, body + nlen, clear);
+	memcpy(clear_copy, body + po, clear);
 
 	const struct blob_db_iov aad[] = {
-		{ head, sizeof(*head) }, { body, nlen + clear },
+		{ head, sizeof(*head) }, { body, po + clear },
 	};
 
-	rc = blob_db_slot_open(nonce, aad, ARRAY_SIZE(aad), body + nlen + clear,
+	rc = blob_db_slot_open(nonce, aad, ARRAY_SIZE(aad), body + po + clear,
 			       out != NULL ? out + clear : NULL, len - clear,
-			       body + nlen + len);
+			       body + po + len);
 	if (rc == 0 && out != NULL) {
 		memcpy(out, clear_copy, clear);
 	}
@@ -2122,8 +2397,8 @@ static int slot_open_at(uint16_t bid, off_t off, const struct slot_head *head,
 }
 #endif /* CONFIG_BLOB_DB_PROTECTED */
 
-/* Finish the slot assembled at @p s -- head, any stored nonce, and the
- * payload in the clear at its place -- by sealing it in place and writing its
+/* Finish the slot assembled at @p s -- head, any transaction number and
+ * stored nonce, and the payload in the clear at its place -- by sealing it in place and writing its
  * tag and CRC. @p cnonce is a COMPACTED slot's derived nonce. */
 static int slot_seal(uint8_t *s, const uint8_t *cnonce)
 {
@@ -2135,19 +2410,21 @@ static int slot_seal(uint8_t *s, const uint8_t *cnonce)
 #if defined(CONFIG_BLOB_DB_PROTECT_AUTH)
 	ARG_UNUSED(cnonce);
 
-	const struct blob_db_iov iov = { s, sizeof(*head) + len };
-	int rc = blob_db_slot_mac(&iov, 1, s + sizeof(*head) + len);
+	const struct blob_db_iov iov = { s, slot_payload_off(flags) + len };
+	int rc = blob_db_slot_mac(&iov, 1, s + iov.n);
 
 	if (rc < 0) {
 		return rc;
 	}
 #elif defined(CONFIG_BLOB_DB_PROTECT_AEAD)
-	const size_t nlen = slot_nonce_len(flags);
 	const size_t clear = slot_clear_len(flags, len);
-	const size_t po = sizeof(*head) + nlen;
+	const size_t po = slot_payload_off(flags);
 	const struct blob_db_iov aad = { s, po + clear };
-	int rc = blob_db_slot_seal(nlen ? s + sizeof(*head) : cnonce, &aad, 1,
-				   s + po + clear, len - clear, s + po + len);
+	int rc = blob_db_slot_seal(slot_nonce_len(flags)
+					   ? s + sizeof(*head) + slot_txn_len(flags)
+					   : cnonce,
+				   &aad, 1, s + po + clear, len - clear,
+				   s + po + len);
 
 	if (rc < 0) {
 		return rc;
@@ -2281,8 +2558,7 @@ static int slot_crc_ok_on_flash(uint16_t bid, off_t off,
 {
 	uint8_t chunk[64];
 	off_t at = bucket_offset(bid) + off + (off_t)sizeof(*sh);
-	/* Sized as appended: the flags are not this build's (slot_foreign_at()). */
-	size_t left = slot_crc_off(0, sh->hdr.val_len) - sizeof(*sh);
+	size_t left = slot_foreign_crc_off(&sh->hdr) - sizeof(*sh);
 	uint16_t c = crc16_ccitt(0xffff, (const uint8_t *)sh, sizeof(*sh));
 	uint16_t stored;
 	int rc;
@@ -2304,6 +2580,27 @@ static int slot_crc_ok_on_flash(uint16_t bid, off_t off,
 	}
 	*ok = c == stored;
 	return 0;
+}
+
+/* Whether the slot at @p off of bucket @p bid belongs to a transaction that
+ * never committed. Reads flash only while there is one: mount rolls it back,
+ * so that is a session whose rollback failed. */
+static int slot_undone_on_flash(uint16_t bid, off_t off, uint8_t flags,
+				bool *undone)
+{
+	uint8_t no[sizeof(uint32_t)];
+
+	*undone = false;
+	if (!txn_is_dead() || slot_txn_len(flags) == 0) {
+		return 0;
+	}
+
+	const int rc = blob_db_store_read(bucket_offset(bid) + off +
+					  (off_t)sizeof(struct slot_head), no,
+					  sizeof(no));
+
+	*undone = rc == 0 && sys_get_le32(no) == st.tx_seq;
+	return rc;
 }
 
 /* Walk bucket `bid` by slot header, recording the append cursor and the LAST
@@ -2398,8 +2695,17 @@ static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 			break;
 		}
 		if (sh.id == target_id && cursor < limit) {
-			out->target_off = cursor;
-			out->target     = sh;
+			bool undone;
+
+			rc = slot_undone_on_flash(bid, cursor, sh.hdr.flags,
+						  &undone);
+			if (rc < 0) {
+				return rc;
+			}
+			if (!undone) {
+				out->target_off = cursor;
+				out->target     = sh;
+			}
 		}
 		cursor += ssz;
 	}
@@ -2408,14 +2714,26 @@ static int scan_bucket_for(uint16_t bid, uint64_t target_id, off_t limit,
 	return 0;
 }
 
+#if !defined(CONFIG_BLOB_DB_PROTECTED)
+/* @p d holds a verified slot from after its head: leave the payload at its
+ * start. Protected, slot_open() does. */
+static inline void slot_body_to_payload(uint8_t *d, uint8_t flags,
+					uint16_t val_len)
+{
+	if (slot_txn_len(flags) > 0 && val_len > 0) {
+		memmove(d, d + slot_txn_len(flags), val_len);
+	}
+}
+#endif
+
 /* Read the target slot's payload into `dst` and check its CRC, then, in a
  * protected store, its tag.
  *
  * The CRC is computed over the header and id bytes exactly as they were read
  * from flash — not over a reconstruction — so a slot written by a version that
  * used a currently-reserved field still verifies against its own bytes. A
- * protected store reads everything after the head -- [nonce] || payload ||
- * tag || crc -- in one transaction and decrypts into `dst`, a sector buffer,
+ * protected store reads everything after the head -- [txn] || [nonce] ||
+ * payload || tag || crc -- in one read and decrypts into `dst`, a sector buffer,
  * never into the caller's buffer, so a slot that fails leaves nothing behind
  * that a caller could take for data.
  *
@@ -2461,6 +2779,7 @@ static int slot_verify(uint16_t bid, const struct bucket_scan *sc, void *dst)
 #if defined(CONFIG_BLOB_DB_PROTECTED)
 	return slot_open_at(bid, sc->target_off, &sc->target, d, d);
 #else
+	slot_body_to_payload(d, sc->target.hdr.flags, val_len);
 	return 0;
 #endif
 }
@@ -2667,7 +2986,8 @@ static uint8_t __aligned(4) g_win[CONFIG_BLOB_DB_READ_WINDOW];
 
 /* Fetch the slot at @p off of bucket @p bid -- head, payload and CRC -- with one
  * windowed read (two when it is longer than the window), check it names @p id
- * and verify its CRC. The payload goes to @p out (room for val_len + 2).
+ * and verify its CRC. The payload goes to @p out, which needs room for the
+ * whole slot after its head.
  * Returns -EAGAIN for anything that is not an intact slot of @p id there. */
 static int slot_fetch(uint16_t bid, uint64_t id, uint32_t off, uint32_t limit,
 		      struct slot_head *sh, uint8_t *out)
@@ -2715,6 +3035,7 @@ static int slot_fetch(uint16_t bid, uint64_t id, uint32_t off, uint32_t limit,
 	/* -EACCES: intact and not authentic, which no fallback answers. */
 	return slot_open_at(bid, off, sh, out, out);
 #else
+	slot_body_to_payload(out, sh->hdr.flags, sh->hdr.val_len);
 	return 0;
 #endif
 }
@@ -2913,18 +3234,26 @@ static int slot_fetch(uint16_t bid, uint64_t id, uint32_t off, uint32_t limit,
 	if (sh->id != id || !(sh->hdr.flags & BLOB_DB_SLOT_F_SEALED) ||
 	    BLOB_DB_SLOT_FLAGS_UNKNOWN(sh->hdr.flags) ||
 	    sh->hdr.val_len > CONFIG_BLOB_DB_MAX_PAYLOAD_LEN ||
-	    off + slot_size_for(sh->hdr.val_len) > limit) {
+	    off + slot_size_of(sh->hdr.flags, sh->hdr.val_len) > limit) {
 		return -EAGAIN;
 	}
+	const size_t body = slot_crc_off(sh->hdr.flags, sh->hdr.val_len) -
+			    sizeof(*sh);
+
 	rc = blob_db_store_read(bucket_offset(bid) + off + sizeof(*sh), out,
-				sh->hdr.val_len + sizeof(uint16_t));
+				body + sizeof(uint16_t));
 	if (rc < 0) {
 		return rc;
 	}
 	uint16_t stored;
 
-	memcpy(&stored, out + sh->hdr.val_len, sizeof(stored));
-	return slot_crc16(&sh->hdr, sh->id, out, sh->hdr.val_len) == stored ? 0 : -EAGAIN;
+	memcpy(&stored, out + body, sizeof(stored));
+	if (crc16_ccitt(crc16_ccitt(0xffff, (const uint8_t *)sh, sizeof(*sh)),
+			out, body) != stored) {
+		return -EAGAIN;
+	}
+	slot_body_to_payload(out, sh->hdr.flags, sh->hdr.val_len);
+	return 0;
 }
 #endif
 
@@ -3022,7 +3351,7 @@ static int delta_materialize_ram(const uint8_t *buf, off_t off, uint8_t *out, ui
 			return -EIO;   /* every link is an older slot of the same id */
 		}
 		chain[n++] = (uint32_t)at;
-		const uint8_t *p = buf + at + sizeof(struct blob_db_slot_hdr) + sizeof(uint64_t);
+		const uint8_t *p = buf + at + slot_payload_off(sv.flags);
 
 		if (!(sv.flags & BLOB_DB_SLOT_F_DELTA)) {
 			memcpy(out, p, sv.val_len);
@@ -3036,7 +3365,7 @@ static int delta_materialize_ram(const uint8_t *buf, off_t off, uint8_t *out, ui
 	}
 	for (int i = n - 2; i >= 0; i--) {
 		slot_view_at(buf, chain[i], &sv);
-		const uint8_t *p = buf + chain[i] + sizeof(struct blob_db_slot_hdr) + sizeof(uint64_t);
+		const uint8_t *p = buf + chain[i] + slot_payload_off(sv.flags);
 
 		if (delta_parse(p, sv.val_len, &d) < 0 || delta_apply(out, len, &d) < 0) {
 			return -EIO;
@@ -3122,8 +3451,20 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 	 * change what an id's index record says, and no read appends. */
 	IDX_INVALIDATE();
 
+#if defined(CONFIG_BLOB_DB_TXN)
+	/* A transaction's first slot: the record that says it is open has to
+	 * be on flash before any slot that carries its number. */
+	{
+		const int orc = txn_window_open();
+
+		if (orc < 0) {
+			return orc;
+		}
+	}
+#endif
+
 	uint8_t *buf = g_slot_buf;
-	const uint8_t flags = BLOB_DB_SLOT_F_SEALED | extra_flags;
+	const uint8_t flags = BLOB_DB_SLOT_F_SEALED | extra_flags | slot_txn_flag();
 
 	struct blob_db_slot_hdr *shdr = (struct blob_db_slot_hdr *)buf;
 
@@ -3132,6 +3473,9 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 	shdr->val_len  = val_len;
 
 	memcpy(buf + sizeof(*shdr), &id, sizeof(id));
+	if (slot_txn_len(flags) > 0) {
+		sys_put_le32(st.tx_seq, buf + sizeof(struct slot_head));
+	}
 
 #if defined(CONFIG_BLOB_DB_PROTECT_AEAD)
 	/* The nonce is taken before anything is written: a counter value is
@@ -3143,7 +3487,8 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 		if (src < 0) {
 			return src;
 		}
-		nonce_make(buf + sizeof(struct slot_head), st.salt, seq);
+		nonce_make(buf + sizeof(struct slot_head) + slot_txn_len(flags),
+			   st.salt, seq);
 	}
 #endif
 
@@ -3187,6 +3532,8 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
 
 		blob_db_sidx_note(bid, id, (uint32_t)write_cursor,
 				  (uint32_t)total, tomb);
+		/* The version a compaction dropped to make room is back. */
+		txn_torn_clear(TXN_TORN_REPLACED);
 	}
 	return rc;
 }
@@ -3221,6 +3568,12 @@ static int append_slot2(uint16_t bid, off_t write_cursor, uint64_t id,
  * slot that does not open is copied as it is, so reads of it keep answering
  * -EIO: compaction never decides what tampered data means.
  *
+ * While a transaction is open, what its rollback would bring back stays: see
+ * slot_superseded(). Its own tombstones stay too, since the versions they hide
+ * do. @p replacing (0: none) is the id about to get a new slot in it; the one
+ * it already has there is dropped, so an id never needs room for three
+ * versions, and *@p replaced says so: the append has to follow.
+ *
  * Returns the new image's length, or a negative errno: -EIO when a live
  * delta does not resolve, and the caller then leaves the bucket alone. */
 #if defined(CONFIG_BLOB_DB_PROTECTED)
@@ -3247,7 +3600,8 @@ static int resident_open(const uint8_t *img, off_t off, const uint8_t *cbase,
 
 static int build_compacted_image(const uint8_t *src, uint8_t *buf,
 				 uint16_t bid, off_t *stop,
-				 const uint8_t *cbase)
+				 const uint8_t *cbase, uint64_t replacing,
+				 bool *replaced)
 {
 	struct blob_db_bucket_hdr *bhdr = (struct blob_db_bucket_hdr *)buf;
 
@@ -3267,6 +3621,7 @@ static int build_compacted_image(const uint8_t *src, uint8_t *buf,
 	off_t cursor     = BLOB_DB_BUCKET_DATA_OFF;
 
 	*stop = cursor;
+	*replaced = false;
 	for (;;) {
 		struct slot_view sv;
 		bool intact;
@@ -3275,10 +3630,28 @@ static int build_compacted_image(const uint8_t *src, uint8_t *buf,
 			break;
 		}
 
-		bool keep = intact && !slot_superseded(src, cursor, &sv);
+		bool keep = intact && !slot_superseded(src, cursor, &sv, true);
+
+		if (sv.mine && sv.id == replacing) {
+			*replaced = *replaced || keep;
+			keep = false;
+		}
 
 #if defined(CONFIG_BLOB_DB_PROTECTED)
-		if (keep && (sv.flags & BLOB_DB_SLOT_F_TOMBSTONE)) {
+		if (sv.undone && !slot_superseded(src, cursor, &sv, true)) {
+			/* The same for a slot said to be an undone
+			 * transaction's: one that is not ours stays, and
+			 * answers -EIO once the rollback is recorded. */
+			const int rc = resident_open(src, cursor, old_cbase,
+						     NULL);
+
+			if (rc == -EACCES) {
+				keep = true;
+			} else if (rc < 0) {
+				return rc;
+			}
+		}
+		if (keep && (sv.flags & BLOB_DB_SLOT_F_TOMBSTONE) && !sv.mine) {
 			/* Dropped only if it is ours: a forged tombstone
 			 * stays, and keeps answering -EIO. */
 			const int rc = resident_open(src, cursor, old_cbase,
@@ -3301,10 +3674,11 @@ static int build_compacted_image(const uint8_t *src, uint8_t *buf,
 			const uint8_t flags = sv.flags | BLOB_DB_SLOT_F_COMPACTED;
 			int rc;
 
-			memcpy(d, src + cursor, sizeof(struct slot_head));
+			memcpy(d, src + cursor, sizeof(struct slot_head) +
+						slot_txn_len(sv.flags));
 			d[0] = flags;
 			rc = resident_open(src, cursor, old_cbase,
-					   d + sizeof(struct slot_head));
+					   d + slot_payload_off(flags));
 			if (rc == 0) {
 				uint8_t nonce[BLOB_DB_NONCE_LEN];
 				const size_t size = slot_size_of(flags,
@@ -3332,7 +3706,7 @@ static int build_compacted_image(const uint8_t *src, uint8_t *buf,
 		}
 #endif
 #else
-		if (sv.flags & BLOB_DB_SLOT_F_TOMBSTONE) {
+		if ((sv.flags & BLOB_DB_SLOT_F_TOMBSTONE) && !sv.mine) {
 			keep = false;
 		}
 #endif
@@ -3360,7 +3734,7 @@ static int build_compacted_image(const uint8_t *src, uint8_t *buf,
 					uint16_t crc = slot_crc16(h, sv.id, val, len);
 
 					memcpy(val + len, &crc, sizeof(crc));
-					const size_t total = slot_size_for(len);
+					const size_t total = slot_size_of(0, len);
 					const size_t base = BLOB_DB_SLOT_OVERHEAD + len;
 
 					if (total > base) {
@@ -3439,7 +3813,7 @@ static int compaction_may_drop_tail(uint16_t bid, const uint8_t *old_buf,
 		return -ENOTSUP;
 	}
 
-	const off_t span = (off_t)slot_size_for(CONFIG_BLOB_DB_MAX_PAYLOAD_LEN);
+	const off_t span = (off_t)slot_size_max();
 
 	for (off_t i = stop + span; i < (off_t)st.peb_size; i++) {
 		if (old_buf[i] != 0xff) {
@@ -3465,6 +3839,18 @@ static inline size_t scratch_seal_len(void)
 static inline off_t scratch_seal_off(void)
 {
 	return (off_t)(st.peb_size - scratch_seal_len());
+}
+
+/* Whether a slot of @p size bytes can be appended at @p cursor.
+ *
+ * Inside a transaction its rollback has to be able to compact the bucket, and
+ * the image it keeps, at most what lies before the transaction's first slot
+ * here, has to leave room for the scratch seal: 40 bytes in a protected store,
+ * more than its smallest slot. */
+static inline bool slot_fits(off_t cursor, size_t size)
+{
+	return cursor + (off_t)size <= (off_t)st.peb_size &&
+	       (!in_txn() || cursor <= scratch_seal_off());
 }
 
 static int scratch_seal_write(off_t scratch_off, const uint8_t *image,
@@ -3629,7 +4015,9 @@ static int compact_commit(uint16_t bid, const uint8_t *new_buf, size_t new_len)
 	return 0;
 }
 
-static int compact_bucket(uint16_t bid)
+/* Rewrite bucket @p bid without its garbage. @p replacing is the id the caller
+ * is about to append a slot for, or 0 (build_compacted_image()). */
+static int compact_bucket(uint16_t bid, uint64_t replacing)
 {
 	int rc = read_bucket(bid, g_bbuf);
 	if (rc < 0) {
@@ -3671,7 +4059,9 @@ static int compact_bucket(uint16_t bid)
 #else
 	const uint8_t *src = g_bbuf;
 #endif
-	const int built = build_compacted_image(src, g_bbuf, bid, &stop, cbase);
+	bool replaced;
+	const int built = build_compacted_image(src, g_bbuf, bid, &stop, cbase,
+						replacing, &replaced);
 
 	if (built < 0) {
 		return built;
@@ -3690,6 +4080,9 @@ static int compact_bucket(uint16_t bid)
 	IO_CAUSE_BYTES(bytes_compacted, new_len);
 
 	rc = compact_commit(bid, g_bbuf, new_len);
+	if (rc == 0 && replaced) {
+		txn_torn_set(TXN_TORN_REPLACED);
+	}
 
 	/* Every slot moved. The image is still in RAM, so re-index it from
 	 * there rather than leave the bucket's lookups to walk. */
@@ -3926,6 +4319,17 @@ void blob_db_test_wedge(void)
  * master record, no erase; a segmented update already costs K slot writes. */
 static int persist_seg_owner(uint64_t owner)
 {
+	if (in_txn()) {
+		/* No record: a power cut undoes the segments with the rest of
+		 * the transaction, so there is nothing to sweep. A call that
+		 * returns before it is done dooms it (txn_settle()). */
+		if (owner != 0) {
+			txn_torn_set(TXN_TORN_SEGMENTS);
+			return 0;
+		}
+		txn_torn_clear(TXN_TORN_SEGMENTS);
+		return txn_refuse();
+	}
 	if (st.seg_owner == owner) {
 		return 0;
 	}
@@ -4213,15 +4617,15 @@ static int seg_write_chunk(uint64_t owner, uint16_t seq, const void *chunk,
 			}
 		}
 
-		if (cursor + (off_t)ssz > (off_t)st.peb_size) {
-			rc = compact_bucket(bid);
+		if (!slot_fits(cursor, ssz)) {
+			rc = compact_bucket(bid, 0);
 			if (rc == 0) {
 				rc = walk_cursor(bid, sid, &cursor);
 				if (rc < 0) {
 					return rc;
 				}
 			}
-			if (cursor + (off_t)ssz > (off_t)st.peb_size) {
+			if (!slot_fits(cursor, ssz)) {
 				LOG_DBG("segment %u: bucket %u full, reprobing",
 					seq, bid);
 				continue;   /* fresh id -> different bucket */
@@ -4254,7 +4658,7 @@ static int seg_write_chunk(uint64_t owner, uint16_t seq, const void *chunk,
 static int seg_release_one(uint64_t sid)
 {
 	const uint16_t bid = id_to_bucket(sid);
-	const off_t ssz = (off_t)slot_size_for(0);
+	const size_t ssz = slot_size_for(0);
 	bool formatted;
 	bool compacted = false;
 	off_t cursor;
@@ -4270,8 +4674,8 @@ static int seg_release_one(uint64_t sid)
 	if (rc < 0) {
 		return rc;
 	}
-	if (cursor + ssz > (off_t)st.peb_size) {
-		rc = compact_bucket(bid);
+	if (!slot_fits(cursor, ssz)) {
+		rc = compact_bucket(bid, sid);
 		if (rc < 0) {
 			return rc;
 		}
@@ -4280,7 +4684,7 @@ static int seg_release_one(uint64_t sid)
 		if (rc < 0) {
 			return rc;
 		}
-		if (cursor + ssz > (off_t)st.peb_size) {
+		if (!slot_fits(cursor, ssz)) {
 			return -ENOSPC;
 		}
 	}
@@ -4294,11 +4698,16 @@ static int seg_release_one(uint64_t sid)
 }
 
 /* Tombstone a generation of segments. Best effort: a failure leaves that
- * segment live (see seg_release_one()). */
+ * segment live (see seg_release_one()). Inside a transaction, which records no
+ * owner for a later sweep, it dooms the transaction instead. */
 static void seg_release(const uint8_t *ids, uint16_t k)
 {
 	for (uint16_t j = 0; j < k; j++) {
-		(void)seg_release_one(seg_id_at(ids, j));
+		const int rc = seg_release_one(seg_id_at(ids, j));
+
+		if (rc < 0 && rc != -ENOENT) {
+			txn_doom();
+		}
 	}
 }
 
@@ -4462,8 +4871,8 @@ static int index_commit(uint64_t id, const struct blob_db_index_hdr *h,
 		}
 	}
 
-	if (cursor + (off_t)slot_size_for(idx_len) > (off_t)st.peb_size) {
-		rc = compact_bucket(bid);
+	if (!slot_fits(cursor, slot_size_for(idx_len))) {
+		rc = compact_bucket(bid, id);
 		if (rc < 0) {
 			return rc;
 		}
@@ -4471,7 +4880,7 @@ static int index_commit(uint64_t id, const struct blob_db_index_hdr *h,
 		if (rc < 0) {
 			return rc;
 		}
-		if (cursor + (off_t)slot_size_for(idx_len) > (off_t)st.peb_size) {
+		if (!slot_fits(cursor, slot_size_for(idx_len))) {
 			return -ENOSPC;
 		}
 	}
@@ -4808,7 +5217,7 @@ static int get_impl(uint64_t id, void *out, size_t out_sz, size_t *out_len)
 	/* A delta nobody has rewritten for a while is read for nothing on every
 	 * get: write the value it describes as a full slot, while there is room
 	 * without a compaction. Best effort; the read already succeeded. */
-	if (g_found_depth > 0 && !st.wedged &&
+	if (g_found_depth > 0 && !st.wedged && !in_txn() &&
 	    sc.write_cursor - sc.target_off >= CONFIG_BLOB_DB_DELTA_REBASE_AGE &&
 	    sc.write_cursor + slot_size_for(sc.target.hdr.val_len) <= st.peb_size &&
 	    confirm_cursor(bid, id, &sc) == 0 &&
@@ -4829,6 +5238,9 @@ static int update_impl(uint64_t id, const void *payload, size_t len)
 	}
 	if (st.wedged) {
 		return -EIO;   /* torn compaction; see compact_commit() */
+	}
+	if (txn_refuse() < 0) {
+		return txn_refuse();
 	}
 	/* An id is valid iff alloc_id has handed it out (0 < id < next_id).
 	 * Anything else was never allocated — contract §2 makes this UB, and
@@ -4939,7 +5351,9 @@ static int update_impl(uint64_t id, const void *payload, size_t len)
 			return -EINVAL;   /* an internal id — see §6.6 */
 		}
 #if defined(CONFIG_BLOB_DB_DELTA)
-		delta_ok = rc == 0 && delta_enabled() &&
+		/* Not in a transaction: a delta names an older slot by its
+		 * offset, and there the format leaves DELTA undefined. */
+		delta_ok = rc == 0 && delta_enabled() && !in_txn() &&
 			len <= CONFIG_BLOB_DB_MAX_PAYLOAD_LEN &&
 			!(sc.target.hdr.flags & BLOB_DB_SLOT_F_INDEXED);
 #if defined(CONFIG_BLOB_DB_DELTA_BASE)
@@ -5040,8 +5454,8 @@ static int update_impl(uint64_t id, const void *payload, size_t len)
 #endif
 	const size_t ssz = slot_size_for((uint16_t)len);
 
-	if (write_cursor + ssz > st.peb_size) {
-		rc = compact_bucket(bid);
+	if (!slot_fits(write_cursor, ssz)) {
+		rc = compact_bucket(bid, id);
 		if (rc < 0) {
 			return rc;
 		}
@@ -5057,7 +5471,7 @@ static int update_impl(uint64_t id, const void *payload, size_t len)
 			return rc;
 		}
 		write_cursor = sc.write_cursor;
-		if (write_cursor + ssz > st.peb_size) {
+		if (!slot_fits(write_cursor, ssz)) {
 			return -ENOSPC;
 		}
 	}
@@ -5101,6 +5515,9 @@ static int delete_impl(uint64_t id)
 	}
 	if (st.wedged) {
 		return -EIO;   /* torn compaction; see compact_commit() */
+	}
+	if (txn_refuse() < 0) {
+		return txn_refuse();
 	}
 	if (id == 0) {
 		return -ENOENT;
@@ -5150,30 +5567,9 @@ static int delete_impl(uint64_t id)
 
 	off_t write_cursor = sc.write_cursor;
 
-	if (write_cursor + ssz > st.peb_size) {
-		rc = compact_bucket(bid);
-		if (rc < 0) {
-			return rc;
-		}
-		rc = find_live_slot(bid, id, &sc, g_bbuf);
-		if (rc == -ENOENT) {
-			/* Compaction dropped this id — already deleted. */
-			return -ENOENT;
-		}
-		if (rc < 0) {
-			return rc;
-		}
-		rc = confirm_cursor(bid, id, &sc);
-		if (rc < 0) {
-			return rc;
-		}
-		write_cursor = sc.write_cursor;
-		if (write_cursor + ssz > st.peb_size) {
-			return -ENOSPC;
-		}
-	}
-
 #if defined(CONFIG_BLOB_DB_LARGE_PAYLOADS)
+	/* The segments to release, read before a compaction may drop the index
+	 * that names them (build_compacted_image(), replacing). */
 	uint16_t old_k = 0;
 
 	if (sc.target.hdr.flags & BLOB_DB_SLOT_F_INDEXED) {
@@ -5182,12 +5578,36 @@ static int delete_impl(uint64_t id)
 
 		if (k > 0) {
 			old_k = (uint16_t)k;
-			rc = persist_seg_owner(id);
-			if (rc < 0) {
-				return rc;
-			}
-			SEG_CUT(BLOB_DB_CUT_AFTER_OWNER_SET);
 		}
+	}
+#endif
+
+	if (!slot_fits(write_cursor, ssz)) {
+		rc = compact_bucket(bid, id);
+		if (rc < 0) {
+			return rc;
+		}
+		rc = bucket_cursor(bid, id, &sc);
+		if (rc < 0) {
+			return rc;
+		}
+		rc = confirm_cursor(bid, id, &sc);
+		if (rc < 0) {
+			return rc;
+		}
+		write_cursor = sc.write_cursor;
+		if (!slot_fits(write_cursor, ssz)) {
+			return -ENOSPC;
+		}
+	}
+
+#if defined(CONFIG_BLOB_DB_LARGE_PAYLOADS)
+	if (old_k > 0) {
+		rc = persist_seg_owner(id);
+		if (rc < 0) {
+			return rc;
+		}
+		SEG_CUT(BLOB_DB_CUT_AFTER_OWNER_SET);
 	}
 #endif
 
@@ -5282,7 +5702,7 @@ static int for_each_live_slot(const uint8_t *buf, uint16_t bid, bool open,
 			continue;
 		}
 
-		const bool superseded = slot_superseded(buf, cursor, &sv);
+		const bool superseded = slot_superseded(buf, cursor, &sv, false);
 
 		/* A SEGMENT slot is a chunk of another object, not an object.
 		 * Reporting it would make count() and iterate() describe storage
@@ -5463,6 +5883,7 @@ void blob_db_core_state_get(struct blob_db_core_state *out)
 		.next_id       = st.next_id,
 		.next_id_hint  = st.next_id_hint,
 		.seg_owner     = st.seg_owner,
+		.tx_seq        = st.tx_seq,
 	};
 }
 
@@ -5485,6 +5906,7 @@ bool blob_db_core_slot_at(const uint8_t *buf, off_t off,
 		.flags      = sv.flags,
 		.val_len    = sv.val_len,
 		.total_size = sv.total_size,
+		.undone     = sv.undone,
 		.intact     = intact,
 	};
 	return true;
@@ -5690,6 +6112,9 @@ static int write_impl(uint64_t id, size_t offset, const void *buf,
 	if (st.wedged) {
 		return -EIO;   /* torn compaction; see compact_commit() */
 	}
+	if (txn_refuse() < 0) {
+		return txn_refuse();
+	}
 	if (len > 0 && !buf) {
 		return -EINVAL;
 	}
@@ -5769,8 +6194,11 @@ static int write_impl(uint64_t id, size_t offset, const void *buf,
 	if (rc < 0) {
 		return rc;
 	}
-	if (sc.write_cursor + (off_t)ssz > (off_t)st.peb_size) {
-		rc = compact_bucket(bid);
+	if (!slot_fits(sc.write_cursor, ssz)) {
+		/* Not "replacing": the slot to modify is read again below, so a
+		 * transaction that writes to the id a second time needs room
+		 * for three versions of it here. */
+		rc = compact_bucket(bid, 0);
 		if (rc < 0) {
 			return rc;
 		}
@@ -5782,7 +6210,7 @@ static int write_impl(uint64_t id, size_t offset, const void *buf,
 		if (rc < 0) {
 			return rc;
 		}
-		if (sc.write_cursor + (off_t)ssz > (off_t)st.peb_size) {
+		if (!slot_fits(sc.write_cursor, ssz)) {
 			return -ENOSPC;
 		}
 	}
@@ -5996,6 +6424,13 @@ static int erase_all_impl(void)
 	 * it lands before a crash is not part of the contract. */
 	const uint64_t prev_next = st.next_id;
 
+#if defined(CONFIG_BLOB_DB_TXN)
+	/* A transaction no rollback could undo has no slots left either. */
+	if (st.txn_stuck) {
+		st.tx_seq++;
+		st.txn_stuck = false;
+	}
+#endif
 	st.next_id = 2;
 	st.ceiling_reset = true;
 	rc = master_commit();
@@ -6087,6 +6522,10 @@ int blob_db_maintain(uint32_t budget, struct blob_db_maint_result *result)
 		rc = -ENODEV;
 		goto out;
 	}
+	if (in_txn()) {
+		rc = -EBUSY;
+		goto out;
+	}
 	if (st.wedged) {
 		rc = -EIO;   /* torn compaction; see compact_commit() */
 		goto out;
@@ -6144,7 +6583,7 @@ int blob_db_mount(void)
 int blob_db_unmount(void)
 {
 	blob_db_lock();
-	const int rc = unmount_impl();
+	const int rc = in_txn() ? -EBUSY : unmount_impl();
 
 	blob_db_unlock();
 	return rc;
@@ -6153,7 +6592,7 @@ int blob_db_unmount(void)
 int blob_db_format(void)
 {
 	blob_db_lock();
-	const int rc = format_impl();
+	const int rc = in_txn() ? -EBUSY : format_impl();
 
 	if (rc == 0) {
 		maint_reset();
@@ -6165,7 +6604,7 @@ int blob_db_format(void)
 int blob_db_erase_all(void)
 {
 	blob_db_lock();
-	const int rc = erase_all_impl();
+	const int rc = in_txn() ? -EBUSY : erase_all_impl();
 
 	if (rc == 0) {
 		maint_reset();
@@ -6205,7 +6644,7 @@ int blob_db_get(uint64_t id, void *out, size_t out_sz, size_t *out_len)
 int blob_db_update(uint64_t id, const void *payload, size_t len)
 {
 	blob_db_lock();
-	const int rc = update_impl(id, payload, len);
+	const int rc = txn_settle(update_impl(id, payload, len));
 
 	blob_db_unlock();
 	return rc;
@@ -6233,7 +6672,7 @@ int blob_db_read(uint64_t id, size_t offset, void *out, size_t len,
 int blob_db_write(uint64_t id, size_t offset, const void *buf, size_t len)
 {
 	blob_db_lock();
-	const int rc = write_impl(id, offset, buf, len);
+	const int rc = txn_settle(write_impl(id, offset, buf, len));
 
 	blob_db_unlock();
 	return rc;
@@ -6242,7 +6681,7 @@ int blob_db_write(uint64_t id, size_t offset, const void *buf, size_t len)
 int blob_db_delete(uint64_t id)
 {
 	blob_db_lock();
-	const int rc = delete_impl(id);
+	const int rc = txn_settle(delete_impl(id));
 
 	blob_db_unlock();
 	return rc;
@@ -6274,3 +6713,330 @@ int blob_db_iterate(blob_db_iter_cb_t cb, void *user)
 	blob_db_unlock();
 	return rc;
 }
+
+#if defined(CONFIG_BLOB_DB_TXN)
+/* Transactions: begin, commit, rollback ------------------------------------ */
+
+/* Free record slots an opening record wants behind it. The closing records and
+ * the ones the ceilings may need in between then land in the same sector, and
+ * the other one does not end on "open". */
+#define TXN_LOG_ROOM 8
+
+/* The last number begin hands out is well short of the wrap. */
+#define TXN_SEQ_LAST (UINT32_MAX - 3)
+
+bool blob_db_txn_held(void)
+{
+	return in_txn();
+}
+
+bool blob_db_txn_unclosed(void)
+{
+	return (st.tx_seq & 1) != 0;
+}
+
+/* Before a transaction's first slot: the record that says it is open. One that
+ * writes nothing never gets here, and costs nothing. */
+static int txn_window_open(void)
+{
+	if (!in_txn() || st.txn_open) {
+		return 0;
+	}
+
+	const uint16_t room = st.log_cap - MIN(st.log_next, st.log_cap);
+
+	st.tx_seq++;
+
+	const int rc = master_commit_how(room < MIN(TXN_LOG_ROOM, st.log_cap));
+
+	if (rc < 0) {
+		st.tx_seq--;
+		return rc;
+	}
+	st.txn_open = true;
+	st.txn_rot_gen = st.rot_gen;
+	return 0;
+}
+
+/* Whether bucket @p bid holds a slot numbered @p txn. Reads slot heads only.
+ * A bucket whose header is damaged or not its own holds nothing that any call
+ * reads, and is left as it is. */
+static int txn_in_bucket(uint16_t bid, uint32_t txn, bool *found)
+{
+	uint8_t __aligned(4) peek[BUCKET_PEEK_LEN];
+	int rc = blob_db_store_read(bucket_offset(bid), peek, sizeof(peek));
+
+	*found = false;
+	if (rc < 0) {
+		return rc;
+	}
+	if (bucket_classify(peek, bid, false) != BUCKET_OK) {
+		return 0;
+	}
+
+	off_t cursor = BLOB_DB_BUCKET_DATA_OFF;
+
+	while (cursor + (off_t)BLOB_DB_SLOT_MIN_OVERHEAD <= (off_t)st.peb_size) {
+		uint8_t __aligned(4) h[sizeof(struct slot_head) + BLOB_DB_TXN_LEN];
+		const struct slot_head *sh = (const struct slot_head *)h;
+
+		rc = blob_db_store_read(bucket_offset(bid) + cursor, h,
+					MIN(sizeof(h),
+					    st.peb_size - (size_t)cursor));
+		if (rc < 0) {
+			return rc;
+		}
+		if (sh->hdr.flags == 0xff ||
+		    !(sh->hdr.flags & BLOB_DB_SLOT_F_SEALED) ||
+		    BLOB_DB_SLOT_FLAGS_UNKNOWN(sh->hdr.flags) ||
+		    sh->hdr.val_len > CONFIG_BLOB_DB_MAX_PAYLOAD_LEN) {
+			break;
+		}
+
+		const size_t ssz = slot_size_of(sh->hdr.flags, sh->hdr.val_len);
+
+		if (cursor + (off_t)ssz > (off_t)st.peb_size) {
+			break;
+		}
+		if ((sh->hdr.flags & BLOB_DB_SLOT_F_TXN) &&
+		    slot_txn_no(h) == txn) {
+			*found = true;
+			return 0;
+		}
+		cursor += (off_t)ssz;
+	}
+	return 0;
+}
+
+/* Undo the transaction tx_seq names, which is odd: this session's own, or one
+ * a power cut left. Its slots stop counting at once; compaction then drops
+ * them, and only when none is left does a record close it. A cut anywhere in
+ * between finds it open again and starts over.
+ *
+ * -EIO when a bucket could not be cleaned: the record stays "open", so those
+ * slots go on not counting, here and after any remount, and no transaction can
+ * begin until a mount gets through. A wedged store is not touched at all, since
+ * its sealed scratch image is newer than one of its buckets. */
+static int txn_rollback(void)
+{
+	const uint32_t txn = st.tx_seq;
+	uint16_t left = 0;
+
+	st.txn_open = false;
+	IDX_INVALIDATE();
+	for (uint16_t bid = 0; bid < st.n_buckets && !st.wedged; bid++) {
+		bool found;
+		int rc = txn_in_bucket(bid, txn, &found);
+
+		if (rc == 0 && found) {
+			rc = compact_bucket(bid, 0);
+		}
+		if (rc < 0) {
+			if (left++ == 0) {
+				LOG_ERR("transaction %u: cannot remove its slots "
+					"from bucket %u (%d)", txn, bid, rc);
+			}
+			blob_db_sidx_forget(bid);
+		}
+	}
+	if (st.wedged) {
+		/* The buckets not reached are still indexed as this
+		 * transaction left them. */
+		blob_db_sidx_reset(st.n_buckets);
+	}
+	if (left > 0 || st.wedged) {
+		LOG_ERR("transaction %u: not undone (%u buckets left); a remount "
+			"tries again", txn, left);
+		st.txn_stuck = true;
+		return -EIO;
+	}
+
+	/* With its slots gone the record is bookkeeping: if it does not land,
+	 * the next one says the same, and a mount before that finds nothing to
+	 * undo. */
+	st.tx_seq = txn + 1;
+	if (master_commit() < 0 && master_commit() < 0) {
+		LOG_WRN("transaction %u: rolled back, not recorded", txn);
+	}
+	return 0;
+}
+
+/* Commit the outermost transaction. The first closing record that lands is the
+ * commit. */
+static int txn_close(void)
+{
+	if (!st.txn_open) {
+		return 0;   /* nothing was written */
+	}
+	if (st.wedged) {
+		LOG_ERR("transaction %u: not committed, the store refuses writes",
+			st.tx_seq);
+		return txn_rollback();
+	}
+
+	st.tx_seq++;
+	/* A failed append leaves the log unusable, so the second try is a
+	 * rotation. */
+	if (master_commit() < 0 && master_commit() < 0) {
+		/* Either record may be on flash all the same, and then the next
+		 * mount finds it committed. Nothing may be written until that
+		 * mount has settled it. */
+		st.tx_seq--;
+		LOG_ERR("transaction %u: commit failed; refusing further writes "
+			"until remount", st.tx_seq);
+		st.wedged = true;
+		return txn_rollback();
+	}
+	st.txn_open = false;
+
+	/* The second copy, so that no single damaged record undoes a commit
+	 * already reported. If the log rotated since the opening record, the
+	 * other sector ends on "open": rotating again replaces it. */
+	if (master_commit_how(st.rot_gen != st.txn_rot_gen) < 0) {
+		LOG_WRN("transaction %u: committed, second record failed",
+			st.tx_seq - 1);
+	}
+	return 0;
+}
+
+/* Mount: settle a transaction the last session left open. @p max_txn is the
+ * highest number the doubt scan found (0: no scan), @p bad the number of
+ * written records after the newest good one that do not verify.
+ *
+ * An open record followed by two bad ones was closed: a power cut tears the
+ * last record only, and the mount after it writes no other before the rollback
+ * is done, so the first bad one was whole once. Neither does a later
+ * transaction's slot exist before the one ahead of it is closed. Undoing a
+ * closed one could lose ids whose older versions compaction has dropped. */
+static int txn_recover(uint32_t max_txn, uint16_t bad)
+{
+	if ((st.tx_seq & 1) && bad >= 2) {
+		LOG_WRN("transaction %u: %u bad records after its opening one; "
+			"taking it as committed", st.tx_seq, bad);
+		st.tx_seq++;
+	}
+	if (max_txn > st.tx_seq) {
+		LOG_WRN("bucket scan found transaction %u, past the master's %u",
+			max_txn, st.tx_seq);
+		st.tx_seq = (max_txn | 1) + 1;
+	}
+	if (!(st.tx_seq & 1)) {
+		return 0;
+	}
+
+	LOG_WRN("transaction %u was interrupted; rolling it back", st.tx_seq);
+	(void)txn_rollback();
+
+	/* A bucket it could not clean leaves the store usable (txn_stuck); a
+	 * torn compaction does not. */
+	return st.wedged ? -EIO : 0;
+}
+
+/* Mount: whether the active sector has the closing record of the last
+ * transaction only once. */
+static bool txn_closed_once(void)
+{
+	return st.tx_seq != 0 && !(st.tx_seq & 1) &&
+	       (st.tx_last != st.tx_seq || st.tx_copies < 2);
+}
+
+/* Mount: whether the other master sector, whose header is good, still ends on
+ * an open transaction. The log rotated inside one, and a power cut kept the
+ * second closing record from replacing that sector (txn_close()). Losing the
+ * active sector would then undo what was committed. */
+static bool txn_other_open(uint8_t other, uint32_t rot_gen)
+{
+	struct master_log log;
+
+	return txn_closed_once() && master_log_load(other, rot_gen, &log) == 0 &&
+	       log.newest >= 0 && (log.rec.tx_seq & 1);
+}
+
+/* Mount: write the second closing record if a power cut, or a rotation since,
+ * left only one in the active sector; with @p rotate, into the other sector
+ * first. Best effort: it guards against a fault that has not happened. */
+static void txn_recover_pair(bool rotate)
+{
+	if ((rotate && master_commit_rotate() < 0) ||
+	    (txn_closed_once() && master_commit() < 0)) {
+		LOG_WRN("second closing record failed");
+	}
+}
+
+/* End one level with the lock of its begin held, and one more taken by the
+ * caller. @p commit is what the caller asked for. */
+static int txn_end(bool commit)
+{
+	const bool doomed = st.txn_doomed;
+	int rc;
+
+	st.txn_depth--;
+	if (st.txn_depth > 0) {
+		/* Only the outermost level decides, but an inner abort leaves
+		 * it no choice. */
+		st.txn_doomed = doomed || !commit;
+		return (commit && doomed) ? -ECANCELED : 0;
+	}
+	st.txn_doomed = false;
+	if (commit && !doomed) {
+		return txn_close();
+	}
+	rc = st.txn_open ? txn_rollback() : 0;
+	return (rc == 0 && commit) ? -ECANCELED : rc;
+}
+
+int blob_db_txn_begin(void)
+{
+	int rc = 0;
+
+	blob_db_lock();
+	if (!st.mounted) {
+		rc = -ENODEV;
+	} else if (!(st.incompat & BLOB_DB_FEAT_TXN)) {
+		rc = -ENOTSUP;
+	} else if (st.wedged || st.txn_stuck) {
+		rc = -EIO;
+	} else if (st.txn_depth > 0) {
+		rc = (st.txn_depth == UINT16_MAX) ? -EINVAL : txn_refuse();
+	} else if (st.tx_seq >= TXN_SEQ_LAST) {
+		rc = -ENOSPC;
+	} else {
+#if defined(CONFIG_BLOB_DB_LARGE_PAYLOADS)
+		/* What an earlier call left half written has to be swept
+		 * outside: the owner on record is not this transaction's. */
+		rc = seg_finish_pending();
+#endif
+	}
+	if (rc < 0) {
+		blob_db_unlock();
+		return rc;
+	}
+	st.txn_depth++;
+	return 0;   /* with the lock: the matching commit or abort drops it */
+}
+
+static int txn_end_locked(bool commit)
+{
+	blob_db_lock();
+	if (st.txn_depth == 0) {
+		blob_db_unlock();
+		return -EINVAL;
+	}
+
+	const int rc = txn_end(commit);
+
+	blob_db_unlock();
+	blob_db_unlock();   /* the one begin took */
+	return rc;
+}
+
+int blob_db_txn_commit(void)
+{
+	return txn_end_locked(true);
+}
+
+int blob_db_txn_abort(void)
+{
+	return txn_end_locked(false);
+}
+#endif /* CONFIG_BLOB_DB_TXN */

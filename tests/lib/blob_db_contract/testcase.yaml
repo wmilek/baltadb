@@ -12,3 +12,7 @@ tests:
   lib.blob_db_contract.protect_auth:
     extra_configs:
       - CONFIG_BLOB_DB_PROTECT_AUTH=y
+  # And over a store with transactions, which the containers do not use yet.
+  lib.blob_db_contract.txn:
+    extra_configs:
+      - CONFIG_BLOB_DB_TXN=y

@@ -71,13 +71,14 @@ struct __packed mrec_img {
 	uint64_t seg_owner;
 	uint32_t reserved1;
 	uint32_t fuses;
-	uint32_t reserved2;
+	uint32_t tx_seq;
 	uint32_t crc32;
 };
 BUILD_ASSERT(sizeof(struct mrec_img) == 48, "master record layout drift");
 BUILD_ASSERT(offsetof(struct mrec_img, next_id_hint) == 8, "record drift");
 BUILD_ASSERT(offsetof(struct mrec_img, seg_owner) == 24, "record drift");
 BUILD_ASSERT(offsetof(struct mrec_img, fuses) == 36, "record drift");
+BUILD_ASSERT(offsetof(struct mrec_img, tx_seq) == 40, "record drift");
 BUILD_ASSERT(offsetof(struct mrec_img, crc32) == 44, "record drift");
 
 /* One whole master sector, staged for reading and patching. */

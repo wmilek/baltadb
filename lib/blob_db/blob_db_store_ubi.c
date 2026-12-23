@@ -411,10 +411,11 @@ int blob_db_store_write(off_t off, const void *buf, size_t len)
 }
 
 /* Static data never moves on its own: UBI levels wear only when asked.
- * A bucket erase is already a slow call, so it carries the step. */
+ * A bucket erase is already a slow call, so it carries the step. Not inside a
+ * transaction: see blob_db_txn_unclosed(). */
 static void relocate_step(void)
 {
-	if (CONFIG_BLOB_DB_UBI_RELOCATE_BUDGET > 0) {
+	if (CONFIG_BLOB_DB_UBI_RELOCATE_BUDGET > 0 && !blob_db_txn_unclosed()) {
 		maintain(UBI_MAINTENANCE_RELOCATE, CONFIG_BLOB_DB_UBI_RELOCATE_BUDGET);
 	}
 }
@@ -538,7 +539,9 @@ int blob_db_ubi_maintenance(enum ubi_maintenance_op op, uint32_t budget,
 	int rc = -ENODEV;
 
 	blob_db_lock();
-	if (g_ubi != NULL) {
+	if (blob_db_txn_held()) {
+		rc = -EBUSY;
+	} else if (g_ubi != NULL) {
 		rc = ubi_maintenance(g_ubi, op, budget, &res);
 	}
 	blob_db_unlock();

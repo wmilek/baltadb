@@ -32,9 +32,12 @@
 #define FS_SECTOR_SZ     4096   /* native_sim overlay: 4 KB sectors */
 #define FS_N_BUCKETS     2045   /* 2048 sectors - 2 masters - scratch */
 #define FS_SEALED        0x01
-/* A slot flag no build assigns yet: bit 6 is free in the registry of the
- * master-log proposal (§4.2), so every build here reads it as unknown. */
-#define FS_FLAG_UNKNOWN  0x40
+/* A slot flag no build assigns yet: bit 7 is the last one free in the registry
+ * (doc/layers/l1_blob_db.md), so every build here reads it as unknown. */
+#define FS_FLAG_UNKNOWN  0x80
+/* The slot of a transaction: a 4-byte number follows the id, in every build,
+ * so one without CONFIG_BLOB_DB_TXN sizes it right and reads it as foreign. */
+#define FS_TXN           0x40
 /* Flags whose combination the format leaves undefined (DELTA with any of
  * TOMBSTONE, INDEXED, SEGMENT): foreign to every build, delta or not. */
 #define FS_TOMBSTONE     0x02
@@ -140,6 +143,34 @@ static void forge_slot(uint16_t bid, uint64_t id, uint8_t flags, const char *val
 
 	fs_write(fs_bucket_off(bid) + fs_cursor(bid), slot, ssz);
 }
+
+#if !defined(CONFIG_BLOB_DB_TXN)
+/* Append, by hand, a transaction's slot: its number, then the payload. */
+static void forge_txn_slot(uint16_t bid, uint64_t id, const char *val)
+{
+	static uint8_t slot[64];
+	const uint16_t len = (uint16_t)strlen(val);
+	const size_t crc_at = sizeof(struct fs_slot_head) + 4 + len;
+	const size_t ssz = fs_slot_size(len + 4);
+	const struct fs_slot_head h = {
+		.flags = FS_SEALED | FS_TXN,
+		.val_len = len,
+		.id = id,
+	};
+
+	zassert_true(ssz <= sizeof(slot));
+	memset(slot, 0xff, sizeof(slot));
+	memcpy(slot, &h, sizeof(h));
+	memset(slot + sizeof(h), 0, 4);
+	slot[sizeof(h)] = 1;
+	memcpy(slot + sizeof(h) + 4, val, len);
+
+	const uint16_t crc = crc16_ccitt(0xffff, slot, crc_at);
+
+	memcpy(slot + crc_at, &crc, sizeof(crc));
+	fs_write(fs_bucket_off(bid) + fs_cursor(bid), slot, ssz);
+}
+#endif
 
 static void forge_foreign_slot(uint16_t bid, uint64_t id, const char *val)
 {
@@ -290,6 +321,34 @@ ZTEST(blob_db_foreign, test_undefined_delta_combinations_are_foreign)
 		zassert_ok(blob_db_mount());
 	}
 }
+
+#if !defined(CONFIG_BLOB_DB_TXN)
+/* A transaction's slot is foreign to a build without CONFIG_BLOB_DB_TXN, and
+ * is sized with its number, so what follows it is found where it is. Mount
+ * refuses a store with the feature; this is the second line of defence. */
+ZTEST(blob_db_foreign, test_transaction_slot_is_foreign_without_txn)
+{
+	FS_SKIP_UNLESS_RAW_PARTITION();
+
+	const uint64_t id = fs_put("OLD");
+	const uint16_t bid = (uint16_t)(id % FS_N_BUCKETS);
+	uint8_t buf[16];
+	size_t got;
+
+	zassert_ok(blob_db_unmount());
+	forge_txn_slot(bid, id, "NEWER");
+	fs_read_bucket(bid, fs_before);
+	zassert_ok(blob_db_mount());
+
+	zassert_equal(blob_db_get(id, buf, sizeof(buf), &got), -EIO);
+	zassert_equal(blob_db_update(id, "X", 1), -ENOTSUP);
+
+	zassert_ok(blob_db_unmount());
+	fs_read_bucket(bid, fs_after);
+	zassert_mem_equal(fs_after, fs_before, FS_SECTOR_SZ,
+			  "the bucket was written");
+}
+#endif
 
 /* The root's bucket holds a foreign slot. Binding an empty root, as mount does
  * when it finds none, would reformat the bucket and erase the slot, so mount

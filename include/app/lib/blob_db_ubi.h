@@ -121,6 +121,7 @@ int blob_db_ubi_device_info(struct ubi_device_info *info);
  *
  * @retval 0 Done, or nothing to do.
  * @retval -ENODEV Not mounted.
+ * @retval -EBUSY Inside a transaction (@ref blob_db_txn).
  * @retval -EINVAL @p op is not an operation UBI knows.
  * @retval <0 Negative errno from ubi_maintenance(): -EROFS once the device
  *         is read-only, -EBADMSG for a block that failed verification and

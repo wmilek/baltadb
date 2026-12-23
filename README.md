@@ -331,6 +331,7 @@ unrepresentable.
 | Ids and blobs only, no containers | `CONFIG_BLOB_DB=y` | blob_db |
 | Raw partition instead of UBI | `+ CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y` | drops the UBI volume backend |
 | Objects larger than one flash sector | `+ CONFIG_BLOB_DB_LARGE_PAYLOADS=y` | + segmented objects and partial access |
+| Several updates that survive a power cut together or not at all | `+ CONFIG_BLOB_DB_TXN=y` | + `blob_db_txn_begin()` / `_commit()` / `_abort()`; the containers do not use them yet |
 | Data authenticated on flash | `+ CONFIG_BLOB_DB_PROTECT_AUTH=y` | + AES-CMAC per slot and on metadata, via PSA Crypto |
 | Data encrypted and authenticated on flash | `+ CONFIG_BLOB_DB_PROTECT_AEAD=y` | + AES-CCM per slot, AES-CMAC on metadata, via PSA Crypto |
 

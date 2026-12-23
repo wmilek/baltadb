@@ -56,6 +56,7 @@ static int info_get_impl(struct blob_db_inspect_info *out)
 		.next_id         = st.next_id,
 		.next_id_hint    = st.next_id_hint,
 		.seg_owner       = st.seg_owner,
+		.tx_seq          = st.tx_seq,
 		.wedged          = st.wedged,
 	};
 	return 0;
@@ -140,7 +141,10 @@ static int bucket_get_impl(uint16_t bid, struct blob_db_inspect_bucket *out,
 				   (sv.flags & BLOB_DB_SLOT_F_INDEXED),
 		};
 
-		if (!sv.intact) {
+		if (sv.undone) {
+			si.state = BLOB_DB_INSPECT_UNDONE;
+			out->garbage_bytes += si.size;
+		} else if (!sv.intact) {
 			si.state = BLOB_DB_INSPECT_ROTTEN;
 			out->rotten++;
 			out->garbage_bytes += si.size;

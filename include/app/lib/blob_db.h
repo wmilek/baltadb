@@ -48,7 +48,8 @@ extern "C" {
  *   id ever seen.
  * - **Atomicity.** Each `update` / `delete` is atomic with respect to
  *   crash: either it takes effect fully or it doesn't (on next mount).
- *   Partial writes are detected and discarded.
+ *   Partial writes are detected and discarded. Several of them become one
+ *   step inside a transaction (@ref blob_db_txn).
  *
  * @section blob_db_root Root id
  *
@@ -81,7 +82,43 @@ extern "C" {
  *
  * The lock makes each call atomic, not a sequence of them: a component that
  * needs several calls to see a consistent store (a container mutation, say)
- * still serializes those itself.
+ * still serializes those itself. A transaction does make a sequence atomic: it
+ * holds the lock from begin to commit.
+ *
+ * @section blob_db_txn Transactions
+ *
+ * With `CONFIG_BLOB_DB_TXN`, the `update()`, `write()` and `delete()` calls
+ * between `blob_db_txn_begin()` and `blob_db_txn_commit()` are one step with
+ * respect to a crash: after a power cut, and the mount that follows it, either
+ * all of them happened or none did. The transaction covers the whole store,
+ * whatever ids, and so whatever containers, the calls touch.
+ *
+ * - **One at a time.** Begin takes the library lock and keeps it, so other
+ *   threads' calls wait until the transaction ends. Commit or abort it on the
+ *   thread that began it, soon, and do not wait for another thread inside it.
+ * - **Reads inside see the writes.** Nobody else sees anything before the
+ *   commit.
+ * - **Errors do not undo anything by themselves.** A call that fails leaves
+ *   what the others did in place; the caller then aborts. After a failure that
+ *   leaves an object half written, every further mutation and the commit
+ *   return `-ECANCELED`, and the transaction can only be rolled back.
+ * - **Nesting.** A begin inside a transaction joins it, so a function that
+ *   needs one may be called from another that has one. Only the outermost
+ *   commit commits. An inner abort dooms the whole: the outer commit then
+ *   rolls back and returns `-ECANCELED`.
+ * - **Ids** allocated inside stay allocated when it is rolled back; they are
+ *   never issued again.
+ * - **Room.** Until the commit a bucket has to hold an id's old version beside
+ *   the new one, so a call can return `-ENOSPC` in a transaction where it
+ *   would fit outside one. A partial `write()` to an id the same transaction
+ *   already wrote needs room for three; `update()` never needs more than two.
+ *
+ * A transaction that writes nothing costs nothing. One that does costs three
+ * master records on top of its slots. Rolling back, at abort or at mount, also
+ * rewrites every bucket it wrote to.
+ *
+ * `blob_db_unmount()`, `blob_db_format()`, `blob_db_erase_all()` and
+ * `blob_db_maintain()` return `-EBUSY` inside one.
  *
  * @section blob_db_foreign Slots this build cannot read
  *
@@ -176,7 +213,8 @@ int blob_db_mount(void);
 /**
  * @brief Release the DB. Idempotent.
  *
- * @retval 0 always
+ * @retval 0      released, or not mounted
+ * @retval -EBUSY inside a transaction
  */
 int blob_db_unmount(void);
 
@@ -249,6 +287,8 @@ int blob_db_get(uint64_t id, void *out, size_t out_sz, size_t *out_len);
  * @retval -ENOSPC  partition is full
  * @retval -ENOTSUP the id's bucket holds a slot this build cannot read, so it
  *                  takes no writes (see @ref blob_db_foreign)
+ * @retval -ECANCELED the open transaction can only be rolled back
+ *                  (see @ref blob_db_txn)
  * @retval -ENODEV  not mounted
  * @retval -EIO     flash I/O error, or the bucket holds programmed bytes past
  *                  the end of its log that compaction would have to drop
@@ -345,6 +385,8 @@ int blob_db_read(uint64_t id, size_t offset, void *out, size_t len,
  * @retval -ENOTSUP a bucket the write touches holds a slot this build cannot
  *                  read (see @ref blob_db_foreign)
  * @retval -EINVAL  bad arguments
+ * @retval -ECANCELED the open transaction can only be rolled back
+ *                  (see @ref blob_db_txn)
  * @retval -ENODEV  not mounted
  * @retval -EIO     flash I/O error, or the bucket holds programmed bytes past
  *                  the end of its log that compaction would have to drop
@@ -366,6 +408,8 @@ int blob_db_write(uint64_t id, size_t offset, const void *buf, size_t len);
  * @retval -ENOSPC  partition is full (could not write the tombstone)
  * @retval -ENOTSUP the id's bucket holds a slot this build cannot read (see
  *                  @ref blob_db_foreign)
+ * @retval -ECANCELED the open transaction can only be rolled back
+ *                  (see @ref blob_db_txn)
  * @retval -ENODEV  not mounted
  * @retval -EIO     flash I/O error, or the bucket holds programmed bytes past
  *                  the end of its log that compaction would have to drop
@@ -454,6 +498,7 @@ int blob_db_iterate(blob_db_iter_cb_t cb, void *user);
  *
  * @retval 0        success
  * @retval -ENOTSUP the geometry or the build configuration is unsupported
+ * @retval -EBUSY   inside a transaction
  * @retval -EIO     flash I/O error
  */
 int blob_db_format(void);
@@ -488,6 +533,7 @@ int blob_db_format(void);
  * @retval -ENOSPC  no room to write a new master record; caller must
  *                  fall back to `blob_db_format()`
  * @retval -ENODEV  not mounted
+ * @retval -EBUSY   inside a transaction
  * @retval -EIO     flash I/O error
  */
 int blob_db_erase_all(void);
@@ -537,11 +583,75 @@ struct blob_db_maint_result {
  *
  * @retval 0       success, including nothing to do
  * @retval -ENODEV not mounted
+ * @retval -EBUSY  inside a transaction
  * @retval -EIO    flash I/O error, or a torn compaction refuses writes
  * @retval <0      other negative errno from the backend (UBI: -EROFS once
  *                 the device is read-only)
  */
 int blob_db_maintain(uint32_t budget, struct blob_db_maint_result *result);
+
+#if defined(CONFIG_BLOB_DB_TXN) || defined(__DOXYGEN__)
+/**
+ * @brief Begin a transaction, or join the one this thread has open.
+ *
+ * On success the library lock stays taken until the matching
+ * `blob_db_txn_commit()` or `blob_db_txn_abort()`, one of which has to follow
+ * on the same thread. On failure nothing is held and neither may be called for
+ * it. See @ref blob_db_txn.
+ *
+ * Writes nothing to flash, except to finish what an earlier `update()` or
+ * `delete()` of a large object left behind when it failed.
+ *
+ * @retval 0          success
+ * @retval -ENODEV    not mounted
+ * @retval -ENOTSUP   the store was formatted without the feature TXN
+ * @retval -ECANCELED the open transaction can only be rolled back
+ * @retval -EINVAL    more than 65535 levels
+ * @retval -ENOSPC    the store has run 2^31 transactions, and only
+ *                    `blob_db_format()` starts the count again
+ * @retval -EIO       flash I/O error; a torn compaction refuses writes; or an
+ *                    earlier transaction could not be undone completely (its
+ *                    writes stay invisible, a remount tries again)
+ */
+int blob_db_txn_begin(void);
+
+/**
+ * @brief End a transaction, keeping what it wrote.
+ *
+ * For the outermost one this is the commit: once it returns 0, every write
+ * since begin survives a power cut. For an inner one it only ends the level,
+ * and nothing is durable yet.
+ *
+ * @retval 0          committed, or the inner level ended
+ * @retval -EINVAL    no transaction is open
+ * @retval -ECANCELED not committed: an inner level aborted, or a call left an
+ *                    object half written. The outermost call has undone
+ *                    everything
+ * @retval -EIO       flash I/O error. The writes are invisible from here on
+ *                    and the store refuses further mutations, or, when only
+ *                    the undoing of a doomed transaction failed, further
+ *                    transactions, until a remount settles it. If the commit
+ *                    record itself failed, that remount may find the
+ *                    transaction committed: whole, like after a power cut
+ *                    inside commit
+ */
+int blob_db_txn_commit(void);
+
+/**
+ * @brief End a transaction, undoing everything written since the outermost
+ *        begin.
+ *
+ * An inner abort undoes nothing yet: it leaves the enclosing transaction no
+ * other outcome than a rollback, when its outermost level ends.
+ *
+ * @retval 0       undone, or the inner level ended
+ * @retval -EINVAL no transaction is open
+ * @retval -EIO    a bucket could not be cleaned. What the transaction wrote is
+ *                 invisible all the same, here and after a remount, but no new
+ *                 one can begin until a remount has removed it
+ */
+int blob_db_txn_abort(void);
+#endif /* CONFIG_BLOB_DB_TXN */
 
 #if defined(CONFIG_BLOB_DB_MAINT_WORK) || defined(__DOXYGEN__)
 struct k_work_q;

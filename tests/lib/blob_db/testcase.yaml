@@ -376,3 +376,101 @@ tests:
       - CONFIG_BLOB_DB_LARGE_PAYLOADS=y
       - CONFIG_MAIN_STACK_SIZE=32768
       - CONFIG_BLOB_DB_TEST_CRASH_HOOKS=y
+  # Transactions (CONFIG_BLOB_DB_TXN, doc/proposals/2026-12-23-blob-db-
+  # transactions.md). src/txn.c cuts the power at every write of a commit, an
+  # abort and the mount that undoes one, and checks a random history against a
+  # model; the rest of the suite runs on a store with the feature. Once per
+  # protection mode on flash_area, then on both ways UBI compacts. Errors only
+  # in the log: some thousand mounts each would write 100 000 lines.
+  lib.blob_db.txn:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_SHELL=y
+      - CONFIG_BLOB_DB_SHELL=y
+  lib.blob_db.txn.protect_auth:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_PROTECT_AUTH=y
+  lib.blob_db.txn.protect_aead:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_PROTECT_AEAD=y
+      - CONFIG_BLOB_DB_TEST_PROTECT_HOOKS=y
+  lib.blob_db.txn.ubi:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_UBI=y
+      - CONFIG_UBI_SELF_CHECKS=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+  lib.blob_db.txn.ubi.scratch_compaction.protect_auth:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_UBI=y
+      - CONFIG_UBI_SELF_CHECKS=y
+      - CONFIG_BLOB_DB_UBI_ATOMIC_REPLACE=n
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_PROTECT_AUTH=y
+  lib.blob_db.txn.ubi.protect_aead:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_UBI=y
+      - CONFIG_UBI_SELF_CHECKS=y
+      - CONFIG_BLOB_DB_KEY_APP=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_PROTECT_AEAD=y
+      - CONFIG_BLOB_DB_TEST_PROTECT_HOOKS=y
+  # Large objects and deltas around transactions, every read shortcut on, and
+  # each slot-index answer checked against the walk.
+  lib.blob_db.txn.delta:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_LARGE_PAYLOADS=y
+      - CONFIG_BLOB_DB_TEST_CRASH_HOOKS=y
+      - CONFIG_BLOB_DB_DELTA=y
+      - CONFIG_BLOB_DB_DELTA_BASE=y
+      - CONFIG_BLOB_DB_DELTA_BASE_PCT=50
+      - CONFIG_BLOB_DB_DELTA_REBASE_AGE=512
+      - CONFIG_BLOB_DB_READ_WINDOW=256
+      - CONFIG_BLOB_DB_WALK_CHUNK=512
+      - CONFIG_BLOB_DB_SKIP_IDENTICAL=y
+      - CONFIG_BLOB_DB_FRESH_BIND_FAST=y
+      - CONFIG_BLOB_DB_SLOT_INDEX=y
+      - CONFIG_BLOB_DB_SLOT_INDEX_MAX_BUCKETS=2048
+      - CONFIG_BLOB_DB_SLOT_INDEX_VERIFY=y
+      - CONFIG_ASSERT=y
+  # Protected records rotating every third one, so a transaction seldom ends in
+  # the master sector it began in.
+  lib.blob_db.txn.protect_aead.master_log_tiny:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_PROTECT_AEAD=y
+      - CONFIG_BLOB_DB_TEST_PROTECT_HOOKS=y
+      - CONFIG_BLOB_DB_TEST_MASTER_LOG_CAP=3
+      - CONFIG_BLOB_DB_LARGE_PAYLOADS=y
+      - CONFIG_BLOB_DB_TEST_CRASH_HOOKS=y
+  lib.blob_db.txn.ubi.large_payloads:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_UBI=y
+      - CONFIG_UBI_SELF_CHECKS=y
+      - CONFIG_BLOB_DB_TXN=y
+      - CONFIG_BLOB_DB_LOG_LEVEL_ERR=y
+      - CONFIG_BLOB_DB_LARGE_PAYLOADS=y
+      # The rebind cap on a 3968 B LEB (see lib.blob_db.ubi), less the 4 bytes
+      # of a transaction's number.
+      - CONFIG_BLOB_DB_MAX_PAYLOAD_LEN=1956
+      - CONFIG_BLOB_DB_MAX_SEGMENTS=140
+      - CONFIG_BLOB_DB_TEST_CRASH_HOOKS=y
+      - CONFIG_BLOB_DB_SLOT_INDEX=y
+      - CONFIG_BLOB_DB_SLOT_INDEX_MAX_BUCKETS=2048
+      - CONFIG_BLOB_DB_SLOT_INDEX_VERIFY=y
+      - CONFIG_ASSERT=y

@@ -37,7 +37,12 @@
 #else
 #define ML_INCOMPAT_DELTA  0x0u
 #endif
-#define ML_BUILD_INCOMPAT  (ML_INCOMPAT_LP | ML_INCOMPAT_DELTA)
+#if defined(CONFIG_BLOB_DB_TXN)
+#define ML_INCOMPAT_TXN    0x10u
+#else
+#define ML_INCOMPAT_TXN    0x0u
+#endif
+#define ML_BUILD_INCOMPAT  (ML_INCOMPAT_LP | ML_INCOMPAT_DELTA | ML_INCOMPAT_TXN)
 
 static uint8_t ml_save[2][MI_SECTOR_SZ];
 
@@ -179,8 +184,9 @@ ZTEST(blob_db_master_log, test_format_writes_both_masters)
 		zassert_equal(rec[slot].seg_owner, 0);
 		zassert_equal(rec[slot].fuses, 0);
 		zassert_equal(rec[slot].seq_hint, 0);
-		zassert_equal(rec[slot].reserved0 | rec[slot].reserved1 |
-			      rec[slot].reserved2, 0, "reserved bytes are not 0");
+		zassert_equal(rec[slot].tx_seq, 0);
+		zassert_equal(rec[slot].reserved0 | rec[slot].reserved1, 0,
+			      "reserved bytes are not 0");
 		for (size_t i = sizeof(rec[slot]); i < mi_rec_size(); i++) {
 			zassert_equal(mi_slot(0)[i], 0xff, "record padding");
 		}
@@ -373,6 +379,9 @@ static void p_ro_compat(struct mhdr_img *h) { h->ro_compat |= 0x1; }
 #if !defined(CONFIG_BLOB_DB_DELTA)
 static void p_delta(struct mhdr_img *h) { h->incompat |= 0x4; }
 #endif
+#if !defined(CONFIG_BLOB_DB_TXN)
+static void p_txn(struct mhdr_img *h) { h->incompat |= 0x10; }
+#endif
 
 /* 5b, D19. Each geometry value in a header must match the build and the
  * device, in every ok header, the older one included; otherwise mount
@@ -428,6 +437,22 @@ ZTEST(blob_db_master_log, test_delta_store_is_refused_without_delta)
 	ml_save_masters();
 	for (uint8_t slot = 0; slot < 2; slot++) {
 		ml_expect_refused(slot, p_delta, -ENOTSUP, "DELTA");
+	}
+	zassert_ok(blob_db_mount());
+}
+#endif
+
+#if !defined(CONFIG_BLOB_DB_TXN)
+/* The same for TXN: a build without it cannot tell the slots of an open
+ * transaction from the others. */
+ZTEST(blob_db_master_log, test_txn_store_is_refused_without_txn)
+{
+	ML_SKIP_UNLESS_RAW_PARTITION();
+
+	zassert_ok(blob_db_unmount());
+	ml_save_masters();
+	for (uint8_t slot = 0; slot < 2; slot++) {
+		ml_expect_refused(slot, p_txn, -ENOTSUP, "TXN");
 	}
 	zassert_ok(blob_db_mount());
 }

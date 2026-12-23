@@ -23,6 +23,9 @@ target_sources(app PRIVATE src/master_log.c)
 # Delta slots: values against a model, and power cuts inside delta appends and
 # inside compactions that rewrite chains.
 target_sources_ifdef(CONFIG_BLOB_DB_DELTA app PRIVATE src/delta.c)
+# Transactions, with the power cut at every write of one, of its rollback and
+# of the mount that undoes it.
+target_sources_ifdef(CONFIG_BLOB_DB_TXN app PRIVATE src/txn.c)
 target_sources(app PRIVATE src/slot_index_clock.c)
 # The UBI backend's own behaviour: refusing a substrate it cannot read, and the
 # application hooks of <app/lib/blob_db_ubi.h>.

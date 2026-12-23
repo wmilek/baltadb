@@ -312,6 +312,10 @@ config BLOB_DB_PARTITION_LABEL
 
 config BLOB_DB_MAX_PAYLOAD_LEN
 	int "Max single-slot payload length in bytes"
+	default 1978 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AEAD && BLOB_DB_PROTECT_TAG_16 && BLOB_DB_TXN
+	default 1986 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AEAD && !BLOB_DB_PROTECT_TAG_16 && BLOB_DB_TXN
+	default 1990 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AUTH && BLOB_DB_PROTECT_TAG_16 && BLOB_DB_TXN
+	default 1998 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AUTH && !BLOB_DB_PROTECT_TAG_16 && BLOB_DB_TXN
 	default 1982 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AEAD && BLOB_DB_PROTECT_TAG_16
 	default 1990 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AEAD
 	default 1994 if BLOB_DB_LARGE_PAYLOADS && BLOB_DB_PROTECT_AUTH && BLOB_DB_PROTECT_TAG_16
@@ -333,10 +337,30 @@ config BLOB_DB_MAX_PAYLOAD_LEN
 	  32746 B on 64 KB sectors. A protected store has a 48-byte bucket
 	  header and a larger slot overhead: 2002 B on 4 KB sectors with
 	  BLOB_DB_PROTECT_AUTH, 1990 B with BLOB_DB_PROTECT_AEAD (8-byte tags).
+	  BLOB_DB_TXN takes 4 B more off each of these.
 
 	  The cap is recorded in the store. A build with a larger cap raises
 	  it at mount, keeping the store's blobs, after which builds with the
 	  old cap refuse the store; a build with a smaller cap refuses it.
+
+config BLOB_DB_TXN
+	bool "Transactions"
+	help
+	  blob_db_txn_begin(), blob_db_txn_commit() and blob_db_txn_abort():
+	  after a power cut, either every update and delete between begin and
+	  commit exists or none of them does.
+
+	  A committed transaction costs three master records (48 bytes each,
+	  64 protected) and 4 bytes per slot, and no erase of its own. Undoing
+	  one, at abort or at the mount after a cut, rewrites every bucket it
+	  wrote to. A store that has never run one has no extra flash access.
+
+	  On-flash format: the incompat feature TXN (bit 4), slot flag TXN
+	  (bit 6) and the master record's tx_seq. The feature is set when the
+	  store is formatted, so a store formatted by a build without this
+	  option has no transactions, and a build without it refuses a store
+	  that has the feature. See
+	  doc/proposals/2026-12-23-blob-db-transactions.md.
 
 config BLOB_DB_LARGE_PAYLOADS
 	bool "Objects larger than one slot (segmented)"

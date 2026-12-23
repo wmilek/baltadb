@@ -86,6 +86,8 @@ static const char *state_str(const struct blob_db_inspect_slot *s)
 		return "tomb";
 	case BLOB_DB_INSPECT_ROTTEN:
 		return "rotten";
+	case BLOB_DB_INSPECT_UNDONE:
+		return "undone";
 	}
 	return "?";
 }
@@ -134,6 +136,10 @@ static int cmd_info(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "next id       : %llu (durable ceiling %llu)",
 		    (unsigned long long)in.next_id,
 		    (unsigned long long)in.next_id_hint);
+	if (in.tx_seq) {
+		shell_print(sh, "transactions  : counter %u (%s)", in.tx_seq,
+			    (in.tx_seq & 1) ? "one is open" : "none open");
+	}
 	if (in.seg_owner) {
 		shell_print(sh, "seg write     : in flight for id %llu",
 			    (unsigned long long)in.seg_owner);
