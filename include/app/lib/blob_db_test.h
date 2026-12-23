@@ -25,7 +25,7 @@ extern "C" {
  * cut or a torn compaction would.
  */
 
-#if defined(CONFIG_BLOB_DB_TEST_CRASH_HOOKS)
+#if defined(CONFIG_BLOB_DB_TEST_CRASH_HOOKS) || defined(__DOXYGEN__)
 /**
  * @brief Where to cut a segmented write or delete, for crash tests.
  *

@@ -16,9 +16,14 @@ per-layer documents under *Design — contracts* state what an upper layer may
 rely on, while *Design — implementation* holds feasibility proofs of those
 contracts that nothing above may depend on.
 
-The API reference for the public headers is generated separately by Doxygen and
-published alongside these pages under ``doxygen/``. Build and usage
-instructions live in the repository ``README.md``.
+The `API reference <doxygen/index.html>`_ for the public headers is generated
+separately by Doxygen and published alongside these pages. Build and usage
+instructions live in the repository
+`README <https://github.com/wmilek/baltadb#readme>`_.
+
+*Design — proposals* records how the design got here: each proposal states its
+status at the top, and only what has been folded back into the contract and
+implementation documents is current.
 
 .. toctree::
    :maxdepth: 2
@@ -73,12 +78,6 @@ instructions live in the repository ``README.md``.
 
    reviews/2026-07-26-design-doc-review
    reviews/2026-12-23-published-docs-review
-
-.. toctree::
-   :maxdepth: 2
-   :caption: Zephyr
-
-   zephyr
 
 Indices and tables
 ==================

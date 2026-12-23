@@ -388,21 +388,88 @@ shape_seq 17/17 (no implementation), kvhash **0/2**, logring 32/32, kvdb
 
 ---
 
-## 9. Suggested order of work
+## 9. Disposition
 
-1. **Rename and broken links** (S1) — README, `_doxygen/main.md`, workflow;
-   a few minutes, visible on the landing pages.
-2. **Status banners** on all proposals and a note in `index.rst` (S4, §6);
-   fix the three wrong status lines.
-3. **Remove the phantoms from the contracts**: `blob_db_multi_*`,
-   `PARTITION_LABEL`, `kvdb_config.initial_capacity`, `CONTAINER_*`,
-   kvlist/kvtree backends, pread-as-planned, blobfs-as-scaffolded.
-4. **Decide P7**: document the known leaks as deviations, or fix kvdb create
-   first (cheap) and track the rest behind sweep O1.
-5. **Contradictions inside documents**: CRC-on-failure in `l1_bucketlog.md`,
-   UBI reclaim in `l0_backends.md`, rootreg collisions, kvhash order and
-   geometry.
-6. **Doxygen**: `__DOXYGEN__` guards, kvhash group, exclude template headers,
-   wrong return codes, then turn on `WARN_NO_PARAMDOC`.
-7. **Navigation**: logo, hyperlinks for the document maps first, a glossary,
-   replace `zephyr.rst`.
+### 9.1 Guideline for the content fixes
+
+Decided with the maintainer after this review: **the contract and overview
+pages (`architecture`, `principles`, `application_model`, `doc/layers/`)
+describe the end goal, in prose a person can read; what the code does not do
+yet — limitations, gaps, deviations — is recorded in the implementation
+documents (`doc/impl/`).**
+
+This reclassifies part of the findings above. A contract that specifies a
+feature the code lacks — batch operations, the partition label, kvlist and
+kvtree, the no-leak rule P7 — is not wrong for that reason; what is missing is
+the matching entry in the implementation document. What remains a defect is:
+
+- a contract or overview page that states the *current* state wrongly or
+  mixes it into the goal ("scaffolded, not yet implemented", "planned
+  extension", status lines saying "pre-implementation");
+- a contract that contradicts the goal as the code realises it where the code
+  is the intended design (enumeration order, the real `kvdb_config`, the real
+  Kconfig names, `fnv1a` vs CRC-32);
+- an implementation document that contradicts its own code or itself (CRC on
+  failure, UBI reclaim, kvhash geometry and destroy, logring's fallback);
+- a gap that no implementation document records (the P7 leaks, rootreg
+  collisions on `get_or_create`, `PARTITION_LABEL` being ignored).
+
+### 9.2 Fixed with this review (simple technical issues)
+
+- **S1** — `key_value_db` → `baltadb` in every URL and workspace path: README
+  (badges, site links, `west init`, build and twister commands), the Doxygen
+  front page, `.github/workflows/build.yml` (checkout path and commands), and
+  the build instructions in the app, sample and test READMEs. Historical
+  measurement records ("measured on key_value_db `<sha>`") are left as written.
+- **S2** — logo published (`html_static_path`, `html_logo`, `html_favicon`;
+  Doxygen `PROJECT_LOGO`), using the plain armadillo mark. The lockup SVGs
+  still draw the old name as outlined paths and need redrawing before they can
+  be used.
+- **S3 (part)** — the `architecture.md` §1 document map is hyperlinked and
+  lists `impl/l2_kvhash.md` and `tools/blob_db_export.md`; `index.rst` links
+  the API reference and the README; `myst_heading_anchors = 3` so pages can
+  link to sections.
+- **S4 (part)** — `index.rst` says that proposals are records and each states
+  its status; status lines were corrected or added on eight proposals (§6),
+  and the master-log plan's PR table marks #103 and #104 merged.
+- **S5** — `zephyr.rst` (template text) removed, with the intersphinx
+  extension it alone used; the docs build no longer fetches anything from the
+  network.
+- **S6, S7, S8** — strikethrough reworded (MyST only supports it in HTML and
+  warns under `-W`); `highlight_language = 'none'`; dead
+  `suppress_warnings`/`templates_path` removed.
+- **Doxygen** — iostats and test-hook pages populated (`|| defined(__DOXYGEN__)`);
+  kvhash has its own group with a brief and `@param`s; the example
+  application's Blink driver and Custom library are excluded and the
+  `drivers` group and `z_impl_*` exclusion dropped; the front page lists the
+  whole stack and links the new URLs; obsolete `HTML_TIMESTAMP` /
+  `LATEX_TIMESTAMP` removed; "L1½" used consistently.
+- **References** — README zephyr-ubi pin `v0.1.3`; "P1–P9"; `l2_containers.md`
+  → `l2_kvhash.md` §1.1; `blob_db.h`, `blob_db_internal.h` and the native_sim
+  overlay point at `doc/impl/l1_bucketlog.md`; the unit-test plan's list in
+  `l1_bucketlog.md` §11 is in order.
+
+### 9.3 Still open
+
+Everything in §3–§7 not listed in §9.2, to be fixed under §9.1. The wrong
+return codes in §7 (`kvdb_open`, `rootreg_init`, `blob_db_mount`) and
+`kvdb_has` are left for a decision on whether the header or the code is the
+intended behaviour.
+
+## 10. Suggested order of work for what is open
+
+1. **Status and tense in the contracts and overviews**: drop "scaffolded",
+   "planned extension", "pre-implementation" and similar from
+   `architecture.md`, `l1_blob_db.md`, `l1_root_registry.md`,
+   `l2_containers.md`; state the goal.
+2. **Record the gaps in `doc/impl/`**: the P7 leaks per container and
+   interface, `get_or_create` collisions, the ignored partition label, batch
+   operations and kvlist/kvtree/seq not yet built.
+3. **Correct the contracts where the code is the design**: `kvdb_config`,
+   Kconfig names, header list, logring shape, the end-to-end walk.
+4. **Contradictions inside implementation documents**: CRC on failure in
+   `l1_bucketlog.md`, UBI reclaim in `l0_backends.md`, kvhash order, geometry
+   and destroy, logring fallback and epoch 0.
+5. **Doxygen return codes**, then turn on `WARN_NO_PARAMDOC`.
+6. **Navigation**: hyperlink the remaining cross-references, add a glossary,
+   redraw the lockup logo.

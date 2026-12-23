@@ -1,5 +1,8 @@
 # Implementation plan — large payloads in `blob_db`
 
+Status: **executed** — all five PRs landed in #10 (2026-08-15). Format
+numbers below are those of the time; the current format is major 5.
+
 2026-08-09 · plan for `2026-08-09-large-payloads.md` + its cost addendum
 · impact notes: `2026-08-09-kvhash-impact.md`, `2026-08-09-rootreg-kvdb-impact.md`
 
