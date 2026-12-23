@@ -72,6 +72,7 @@ instructions live in the repository ``README.md``.
    :caption: Design — reviews
 
    reviews/2026-07-26-design-doc-review
+   reviews/2026-12-23-published-docs-review
 
 .. toctree::
    :maxdepth: 2
