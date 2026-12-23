@@ -1,5 +1,8 @@
 # Implementation plan — the master as a log, and format features
 
+Status: **executed** — PRs 1–4 merged as #101–#104; the format is documented
+in `doc/impl/l1_bucketlog.md`.
+
 2026-11-01 · plan for `2026-10-28-master-log.md` as revised in #99 (cited
 below as "the proposal")
 · written against `main` at `e00702c`
@@ -193,8 +196,8 @@ The first version of this plan raised A1–A8 against the proposal before
 |---|---|---|---|---|
 | **1** | Refactor: one `master_commit()`, one `master_format()` (#101, merged) | ~120 + ~40 | low | unchanged |
 | **2** | Recovery keyed on the seal, on today's format (D17, first half) (#102, merged) | ~80 + ~150 | low | unchanged |
-| **3** | Foreign slots and the compaction guard (D13 + B2) (#103) | ~150 + ~200 | medium | unchanged |
-| **4** | Major 5 (all of §5) (#104) | ~700 + ~700 | **high** | **break**: 5; 1–4 refused |
+| **3** | Foreign slots and the compaction guard (D13 + B2) (#103, merged) | ~150 + ~200 | medium | unchanged |
+| **4** | Major 5 (all of §5) (#104, merged) | ~700 + ~700 | **high** | **break**: 5; 1–4 refused |
 | **5** | `l1_bucketlog.md`, `kvdb_book` tools, DK re-measure (nRF52840-DK A/B on #104, in `app_perf_blob_db/RESULTS.md`; mount after the binary search not yet re-measured) | docs | low | — |
 
 PRs 2 and 3 are taken out of the format break on purpose. Neither depends on

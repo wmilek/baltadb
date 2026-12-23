@@ -206,10 +206,10 @@ A store formatted without `CONFIG_BLOB_DB_LARGE_PAYLOADS=y` mounts, but the
 ## 1.1.0 — first board run (`65700a8`)
 
 The phases 1.1.0 added, measured on the nRF5340-DK. Source: the hardware
-report on wmilek/key_value_db#53 ([comment][hw-1.1.0]); only its summary
+report on wmilek/baltadb#53 ([comment][hw-1.1.0]); only its summary
 tables were posted, so there is no raw capture for this run below.
 
-[hw-1.1.0]: https://github.com/wmilek/key_value_db/pull/53#issuecomment-6155070727
+[hw-1.1.0]: https://github.com/wmilek/baltadb/pull/53#issuecomment-6155070727
 
 What 1.1.0 added:
 
