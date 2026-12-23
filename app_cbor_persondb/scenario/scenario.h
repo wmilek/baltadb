@@ -63,6 +63,7 @@ int scenario_destroy(struct scenario *s);
 
 struct scenario_fill_report {
 	uint32_t written;     /* persons written by this call */
+	uint32_t skipped;     /* a card of theirs was given away by hand */
 	uint32_t populated;   /* total now in the store */
 	uint32_t target;
 	bool     complete;
