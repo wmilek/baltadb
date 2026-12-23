@@ -53,7 +53,7 @@ class Rules:
 
     def __init__(self, name, valid="equal", sweep=True, copies=2,
                  keep_old=True, reserve=6, confirm=True,
-                 forward=True):
+                 forward=True, newer=True, both=True, other=True):
         self.name = name
         self.valid = valid          # "equal": dead iff number == the open one
                                     # "le":    counts iff number <= committed
@@ -63,6 +63,11 @@ class Rules:
         self.reserve = reserve      # begin rotates below this many free records
         self.confirm = confirm      # mount writes a closing record's missing copy
         self.forward = forward      # two bad records after an open one: committed
+        self.newer = newer          # a higher number on flash: this one is closed
+        self.both = both            # rotated since the opening record: the
+                                    # second closing record rotates again
+        self.other = other          # mount replaces a sector that still ends
+                                    # on "open" beside a closing record
 
 
 class Flash:
@@ -163,16 +168,26 @@ class Store:
             # after its sweep, so the first bad record was once whole: either
             # the commit's, or written when nothing of the transaction is left.
             self.tx += 1
+        if self.tx & 1 and top > self.tx and self.r.newer:
+            # A later transaction left slots, and none begins before the one
+            # ahead of it is closed: only the closing record is lost.
+            self.tx += 1
         if self.tx & 1:
             self.finish_dead()
+        tail = [t for ok, t in self.f.master[self.active][1] if ok][-2:]
+        ends = [t for ok, t in (self.f.master[1 - self.active] or (0, []))[1] if ok]
+        other_open = self.r.other and tail != [self.tx, self.tx] and \
+            bool(ends) and ends[-1] & 1
         if doubt:
             tx = self.tx
             if top > tx:
                 tx = top + 1 if top & 1 else top
-            if other_bad:
+            if other_bad or other_open:
                 self.rotate(tx)
             else:
                 self.master_commit(tx)
+        elif other_open:
+            self.rotate(self.tx)
         if self.r.confirm and self.r.copies > 1:
             # A cut between the two closing records leaves one of them.
             tail = [t for ok, t in self.f.master[self.active][1] if ok][-2:]
@@ -250,6 +265,7 @@ class Store:
             else:
                 self.master_commit(self.tx + 1)
             self.began = True
+            self.open_gen = self.gen
         if len(self.f.buckets[b]) >= BUCKET_SLOTS:
             self.compact(b, id_ if self.open else None)
             if len(self.f.buckets[b]) >= BUCKET_SLOTS:
@@ -262,8 +278,12 @@ class Store:
     def commit(self):
         if self.began:
             tx = self.tx + 1
-            for _ in range(self.r.copies):
-                self.master_commit(tx)
+            self.master_commit(tx)
+            if self.r.copies > 1:
+                if self.r.both and self.gen != self.open_gen:
+                    self.rotate(tx)     # the other sector ends on "open"
+                else:
+                    self.master_commit(tx)
         self.open = self.began = False
 
     def abort(self):
@@ -296,7 +316,7 @@ def run(rules, rng, fault):
             store.append(id_, val)
 
     for _ in range(rng.randint(1, 4)):                    # power cycles
-        store.steps_left = rng.randint(1, 60)
+        store.steps_left = rng.randint(1, 90)
         cut = False
         allowed = [dict(state)]
         for _ in range(rng.randint(1, 14)):
@@ -315,10 +335,14 @@ def run(rules, rng, fault):
                     want = dict(state)
                     allowed = [before]
                     store.begin()
+                    # Now and then one so long that the log rotates inside.
+                    long = rng.random() < 0.15
                     try:
                         for _ in range(rng.randint(1, 6)):
                             random_op(want)
                             if rng.random() < 0.05:
+                                store.ceiling_record()
+                            for _ in range(rng.randint(0, 14) if long else 0):
                                 store.ceiling_record()
                             if store.view() != want:
                                 return "read inside a transaction is wrong"
@@ -380,10 +404,13 @@ VARIANTS = [
     Rules("one closing record", copies=1),
     Rules("mount does not complete a pair of closing records", confirm=False),
     Rules("two bad records after an open one still roll back", forward=False),
+    Rules("a higher number on flash proves nothing", newer=False),
     Rules("no sweep: a slot counts iff its number <= the committed one", valid="le", sweep=False),
     Rules("sweep, and a slot counts iff its number <= the committed one", valid="le"),
     Rules("compaction unaware of the open transaction", keep_old=False),
     Rules("begin does not reserve log room", reserve=0),
+    Rules("the closing records stay in one sector", both=False),
+    Rules("mount does not replace a sector that ends on an open one", other=False),
 ]
 
 

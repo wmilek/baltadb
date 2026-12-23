@@ -1,6 +1,8 @@
 # Design change proposal — transactions in `blob_db`
 
-Status: **proposal** · 2026-12-23
+Status: **in progress** · 2026-12-23 · step 2 of §9, transactions in `blob_db`
+itself, is implemented behind `CONFIG_BLOB_DB_TXN` (default `n`) on top of
+PR #131; no container uses them yet
 · Target contract: `doc/layers/l1_blob_db.md` (§2, §4; **amends decision D6**, §5.6)
 · Target implementation design: `doc/impl/l1_bucketlog.md` (§3.1, §3.3, §5.1, §5.6, §6)
 · Builds on: PR #131 (protection on major 5), which should merge first (§5)
@@ -87,6 +89,8 @@ Behind `CONFIG_BLOB_DB_TXN`, default `n`.
 - **If commit cannot write its record**, it retries with a rotation. If that
   fails too, it returns `-EIO` and the store refuses writes until a remount,
   which decides the outcome.
+- **After an error that leaves an object half written**, the transaction is
+  doomed too: further writes and the commit return `-ECANCELED`.
 
 Rules for callers:
 
@@ -137,12 +141,16 @@ commit     master record: tx_seq = T+1 (even)       <- the commit point
            the same record again                     commit returns
 ```
 
+The second copy goes into the other sector if the log rotated since the opening
+record. That sector still ends on "open", and losing the newer one would
+otherwise undo the commit.
+
 Every master record carries the current `tx_seq`, so a ceiling update in the
 middle of a transaction changes nothing.
 
-The first write rotates the master log if fewer than about 8 records are left.
-The begin and closing records then stay in one sector, and losing that sector
-falls back to a state from before the transaction, not from inside it.
+The first write rotates the master log if fewer than 8 records are left. The
+begin and closing records then normally share a sector, and the transaction
+needs no erase of its own.
 
 ### 3.3 Which slots count
 
@@ -173,12 +181,15 @@ verifies:
 1. **Odd, and at most one bad record after it:** roll T back (§3.3).
 2. **Odd, and two or more bad records after it:** T had committed. A cut tears
    only the last record, so the first bad one was once whole. Close T forward.
-3. **Even, but the newest record is the only one with this value:** append it
-   again. A cut between the two closing records leaves this.
+3. **Even, but the newest record is the only one with this value:** write it
+   again, into the other sector if that one still ends on "open". A cut between
+   the two closing records leaves this.
 4. **In doubt** (§3.5 of the master-log proposal): the bucket scan that already
    raises the id ceiling also raises `tx_seq` above every number it finds.
    Slots with a higher number than the master knew stay: the record that closed
-   their transaction is what was lost.
+   their transaction is what was lost. A transaction the master calls open is
+   closed as well if a slot with a higher number exists, since none begins
+   before the one ahead of it is closed.
 
 If a bucket cannot be compacted because it is damaged or holds a foreign slot,
 its dead slots stay ignored by the rule in §3.3 and single operations keep
@@ -194,18 +205,27 @@ these ended in a forbidden state:
 | Variant | cuts only | + 1 rotten record | + 2 rotten records | + 1 lost master sector |
 |---|---:|---:|---:|---:|
 | **As proposed** | 0 | 0 | 0 | 0 |
-| Bare counter: valid if number ≤ committed, nothing removed | 14757 | 14755 | 14735 | 14748 |
-| Compaction unaware of the open transaction | 1559 | 1607 | 1566 | 1536 |
-| One closing record | 0 | 11677 | 0 | 0 |
-| Mount does not complete the pair (§3.4 rule 3) | 0 | 47 | 0 | 0 |
-| Two bad records still roll back (§3.4 rule 2) | 0 | 0 | 11051 | 0 |
-| Begin does not reserve log room (§3.2) | 0 | 0 | 1063 | 2454 |
+| Bare counter: valid if number ≤ committed, nothing removed | 15582 | 15525 | 15554 | 15574 |
+| Compaction unaware of the open transaction | 1538 | 1556 | 1502 | 1515 |
+| One closing record | 0 | 11998 | 274 | 1605 |
+| The second closing record never changes sector (§3.2) | 0 | 0 | 113 | 1386 |
+| Mount does not complete the pair (§3.4 rule 3) | 0 | 21 | 0 | 0 |
+| Mount completes it, but always in the same sector (§3.4 rule 3) | 0 | 0 | 0 | 6 |
+| Two bad records still roll back (§3.4 rule 2) | 0 | 0 | 10879 | 0 |
+| A higher number on flash proves nothing (§3.4 rule 4) | 0 | 0 | 0 | 1 |
+| Begin does not reserve log room (§3.2) | 0 | 0 | 0 | 0 |
+
+The faults strike while no transaction is in flight. About one transaction in
+seven writes enough records for the log to rotate inside it.
 
 - "Number ≤ committed" **with** removal passes too. The two tests are
   equivalent once dead slots are removed; §3.3 uses equality because it needs
   no ordering.
 - The model found rule 3 of §3.4. The first version of this design did not have
-  it.
+  it. That the second copy may belong in the other sector came out of the
+  implementation; the model showed it once its transactions were long enough for
+  the log to rotate inside.
+- Reserving log room is no longer needed for safety, only to save an erase.
 - **Why one record is not enough.** If the only commit record rots, mount sees
   T as open and removes its slots. Compaction may already have dropped the
   versions before T, and then the ids are gone, not merely old.
@@ -218,7 +238,7 @@ The design adds no new cryptography, no key and no nonce source.
 |---|---|
 | The record MAC covers bytes 0..43 | `tx_seq` is at 40..43, so it is covered already |
 | AEAD authenticates every clear byte before the ciphertext | the number is one of them; it needs no decryption to find a transaction's slots |
-| AUTH tags the slot head and the payload | the tag input must be extended to include the number |
+| AUTH tags the slot head and the payload | the tag input includes the number |
 | An appended slot's nonce comes from `seq`, and its ceiling never goes down | unchanged; a rollback does not lower a ceiling, so no nonce repeats |
 | Compaction reseals under a fresh random base | rollback is a compaction, so it does too |
 | Compaction drops a tombstone only if it authenticates | the same for a slot of T: one that does not authenticate is kept and reads `-EIO` |
@@ -236,8 +256,7 @@ stricter choice for protected builds is open decision 4.
 
 **Order of work.** PR #131 introduces the helpers that compute slot size,
 payload offset and CRC offset from the flags. The number is one more term in
-them. Building transactions on `main` first would mean doing that refactoring
-twice.
+them, so the implementation sits on top of that PR and can only merge after it.
 
 ## 6. Does it simplify the upper layers?
 
@@ -319,7 +338,7 @@ persondb picks the order in which every cut denies access (rule F5).
 
 | | Cost |
 |---|---|
-| No transaction in use | no extra flash writes; feature off: no code |
+| A store that never runs one | no extra flash access; feature off: no code |
 | A committed transaction | 3 master records (48 B each, 64 B protected), no erase, plus 4 B per slot |
 | Log rotation (one erase) | every 27 transactions on 4 KB sectors, 454 on 64 KB (20 and 340 protected) |
 | Rollback, at abort or mount | one pass over the slot headers, and **one bucket rewrite per bucket touched** |
@@ -357,10 +376,12 @@ persondb picks the order in which every cut denies access (rule F5).
 
 ## 9. Steps
 
-1. Agree on this proposal, amend D6, and merge PR #131.
-2. `blob_db`: format, API, compaction and mount. Tests cut at every flash write
-   of a transaction and of its recovery, in all three protection modes, with
-   the small test master log so rotation is covered.
+1. Agree on this proposal, amend D6 (done), and merge PR #131.
+2. **Done.** `blob_db`: format, API, compaction and mount
+   (`doc/impl/l1_bucketlog.md` §3.8, §5.1, §6.3). The tests
+   (`tests/lib/blob_db/src/txn.c`) cut the power across the writes and erases of
+   a transaction and of its recovery, in all three protection modes, on both
+   backends, and with the small test master log.
 3. kvhash, kvdb and blobfs. Remove blobfs' intent. Leak checks after every cut.
 4. persondb: fix the card ownership bug first, then creation, assign, revoke,
    put and delete (§6.1). Close B8.
@@ -368,6 +389,8 @@ persondb picks the order in which every cut denies access (rule F5).
    `container_intent` skeleton, which was never implemented.
 
 ## 10. Open decisions
+
+Where step 2 had to choose (1 to 5), it took what is proposed here.
 
 1. **Roll back at mount, or later?** Proposed: at mount, so a dead transaction
    never lingers. The rule in §3.3 would also allow postponing the rewrite to
@@ -378,7 +401,7 @@ persondb picks the order in which every cut denies access (rule F5).
 3. **Bit numbers.** Bit 4 assumes PR #135 keeps bit 3. Whichever merges second
    takes the next one.
 4. **Damaged transaction records in a protected store.** Proposed: treat them
-   as damage, keep the transaction, and report an event. The alternative is to
+   as damage, keep the transaction, and log it. The alternative is to
    refuse the mount. That denies an attacker the partial transaction, but one
    lost master sector then stops the device.
 5. **A bucket that cannot be rolled back.** Proposed: begin fails until a
@@ -393,16 +416,13 @@ persondb picks the order in which every cut denies access (rule F5).
 
 ## 11. Not verified
 
-- Nothing is implemented. Code size and timing on hardware are not measured,
-  and the line counts in §6 are of code that could go, not of a finished
-  rewrite.
+- Code size and timing on hardware are not measured. All tests run on
+  `native_sim`.
+- The line counts in §6 are of code that could go, not of a finished rewrite.
 - The model leaves out payload rot, deltas, segmented objects and PR #135's
-  volume resize.
-- Known remaining hole: a master sector lost after a transaction so large that
-  the log rotated in the middle of it. The other sector's newest record then
-  says the transaction is open.
+  volume resize. The library's own tests cover large objects, and deltas around
+  a transaction.
 - Two faults at once are not covered: a cut inside a transaction together with
-  damage to its begin record keeps the part that was written.
-- To check in step 2: UBI can stand an older copy of a block back up. A master
-  block must therefore not be relocated while a transaction is open, or that
-  older copy could end on an odd record.
+  damage to its opening record keeps the part that was written.
+- UBI can stand an older copy of a block back up. The backend therefore does not
+  relocate a master block while a transaction is open; no test forces that case.
