@@ -14,7 +14,7 @@ release = '1.0.0'
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
 
-extensions = ['myst_parser']
+extensions = ['myst_parser', 'sphinx_sitemap']
 
 # Design documents are Markdown (MyST).
 myst_enable_extensions = []
@@ -41,3 +41,11 @@ html_favicon = '_static/logo/armadillo.svg'
 # googlec9637ddd2795deb9.html is the Google Search Console ownership
 # check for https://wmilek.github.io/baltadb/ and must stay published.
 html_extra_path = ['_extra']
+
+# sitemap.xml for search engines (sphinx-sitemap), submitted in Search
+# Console as https://wmilek.github.io/baltadb/sitemap.xml. One language, one
+# version: page URLs are the base URL plus the page path. A robots.txt would
+# only count at the host root, which a project site does not own.
+html_baseurl = 'https://wmilek.github.io/baltadb/'
+sitemap_url_scheme = '{link}'
+sitemap_excludes = ['search.html', 'genindex.html']
