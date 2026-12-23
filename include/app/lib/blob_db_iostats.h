@@ -24,7 +24,7 @@ extern "C" {
  * an implementation, and another one need not count — or cost — the same.
  */
 
-#if defined(CONFIG_BLOB_DB_IOSTATS)
+#if defined(CONFIG_BLOB_DB_IOSTATS) || defined(__DOXYGEN__)
 /**
  * @brief Flash I/O actually performed, counted at the storage seam.
  *

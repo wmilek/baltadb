@@ -15,6 +15,15 @@ extern "C" {
 #endif
 
 /**
+ * @defgroup lib_container_seq seq — sparse indexed array (L2)
+ * @ingroup lib
+ * @{
+ * @brief A Sequence container: a fixed-capacity array of 8-byte slots in the
+ *        root or in leaves it names, small elements inline in their slot and
+ *        larger ones spilled to blobs of their own.
+ */
+
+/**
  * @brief seq's Sequence provider — the sparse indexed array.
  *
  * Bind this into an L3 interface or an application via its @ref seq_ops.
@@ -22,6 +31,8 @@ extern "C" {
  * doc/impl/l2_seq.md for the on-flash layout.
  */
 extern const struct seq_ops seq_array_ops;
+
+/** @} */
 
 #if defined(CONFIG_BLOB_CONTAINER_SEQ_TEST_HOOKS)
 /**

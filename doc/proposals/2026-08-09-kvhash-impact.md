@@ -1,5 +1,9 @@
 # Note — what changes, and what it means for `kvhash`
 
+Status: **historical** — the `kvhash` limits discussed here were later
+addressed by `2026-08-20-kvhash-second-level.md` and
+`2026-10-09-kvhash-spill.md`; line references are to the code of the time.
+
 2026-08-09 · companion to `2026-08-09-large-payloads.md` and its cost addendum
 
 ---

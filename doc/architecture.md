@@ -1,4 +1,4 @@
-# BaltaDB Architecture — Layered Storage Stack
+# BaltaDB Architecture
 
 Status: v2 · Top-level document; per-layer detail lives in `doc/layers/`
 
@@ -9,19 +9,21 @@ Status: v2 · Top-level document; per-layer detail lives in `doc/layers/`
 | Document | Contents |
 |---|---|
 | **this file** | The stack: layers, boundaries, composition model |
-| `doc/principles.md` | Binding design principles (P1–P8) for every layer |
-| `doc/layers/l0_flash.md` | L0 — flash translation: the `blob_db_store` seam its providers must implement |
-| `doc/layers/l1_blob_db.md` | L1 — `blob_db` **contract & requirements** (implementation-agnostic) |
-| `doc/layers/l1_model_container.md` | L1 — the model container: **sufficiency proof** that the blob_db contract can carry the layers above; reference pattern + acceptance-test blueprint |
-| `doc/layers/l1_model_container_list.md` | L1 — the second model container, a doubly linked list: a mutation that writes two existing i-nodes keeps one commit by repairing a derived link |
-| `doc/layers/l1_root_registry.md` | L1½ — root registry (optional helper): key → structure-root map; owns id = 1 when enabled |
-| `doc/layers/l2_containers.md` | L2 — containers: seq, kvlist, kvhash, kvtree, logring |
-| `doc/layers/l3_interfaces.md` | L3 — access interfaces: kvdb, blobfs, settings |
-| `doc/application_model.md` | Building an application on the stack: recommendations for an application's own data model — access interface, one registry key, superblock, versioning |
-| `doc/impl/l1_bucketlog.md` | **Implementation design** (non-normative): the v1 bucket-log allocator — formats, algorithms, costs, open items |
-| `doc/impl/l0_backends.md` | **Implementation design** (non-normative): the two L0 providers — operation mapping, geometry overhead, measured costs |
-| `doc/impl/l2_logring.md` | **Implementation design**: the `logring` per-entry log — format, algorithms, crash model |
-| `doc/impl/l2_seq.md` | **Implementation design** (implemented): the `seq` sparse indexed array — layout, costs, mutation order, crash analysis |
+| [`doc/principles.md`](principles.md) | Binding design principles (P1–P9) for every layer |
+| [`doc/layers/l0_flash.md`](layers/l0_flash.md) | L0 — flash translation: the `blob_db_store` seam its providers must implement |
+| [`doc/layers/l1_blob_db.md`](layers/l1_blob_db.md) | L1 — `blob_db` **contract & requirements** (implementation-agnostic) |
+| [`doc/layers/l1_model_container.md`](layers/l1_model_container.md) | L1 — the model container: **sufficiency proof** that the blob_db contract can carry the layers above; reference pattern + acceptance-test blueprint |
+| [`doc/layers/l1_model_container_list.md`](layers/l1_model_container_list.md) | L1 — the second model container, a doubly linked list: a mutation that writes two existing i-nodes keeps one commit by repairing a derived link |
+| [`doc/layers/l1_root_registry.md`](layers/l1_root_registry.md) | L1½ — root registry (optional helper): key → structure-root map; owns id = 1 when enabled |
+| [`doc/layers/l2_containers.md`](layers/l2_containers.md) | L2 — containers: seq, kvlist, kvhash, kvtree, logring |
+| [`doc/layers/l3_interfaces.md`](layers/l3_interfaces.md) | L3 — access interfaces: kvdb, blobfs, settings |
+| [`doc/application_model.md`](application_model.md) | Building an application on the stack: recommendations for an application's own data model — access interface, one registry key, superblock, versioning |
+| [`doc/impl/l1_bucketlog.md`](impl/l1_bucketlog.md) | **Implementation design** (non-normative): the v1 bucket-log allocator — formats, algorithms, costs, open items |
+| [`doc/impl/l0_backends.md`](impl/l0_backends.md) | **Implementation design** (non-normative): the two L0 providers — operation mapping, geometry overhead, measured costs |
+| [`doc/impl/l2_kvhash.md`](impl/l2_kvhash.md) | **Implementation design**: the `kvhash` hash map — on-flash layout, geometry, `destroy`, enumeration order, open items |
+| [`doc/impl/l2_logring.md`](impl/l2_logring.md) | **Implementation design**: the `logring` per-entry log — format, algorithms, crash model |
+| [`doc/impl/l2_seq.md`](impl/l2_seq.md) | **Implementation design** (implemented): the `seq` sparse indexed array — layout, costs, mutation order, crash analysis |
+| [`doc/tools/blob_db_export.md`](tools/blob_db_export.md) | Tools: the `blob_db` export/import line format and the host script that checks and extracts it |
 | `doc/proposals/` | **Change proposals** (non-normative until accepted): analysis + design for a change that spans a contract and its implementation |
 | `doc/reviews/*.md` | Dated reviews of this document set, with findings and their resolution |
 

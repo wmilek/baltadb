@@ -1,5 +1,8 @@
 # Note — effect on `rootreg` and `kvdb`
 
+Status: **historical** — the "no change" conclusion held; the `kvdb` value
+ceiling noted here was later lifted by `2026-10-09-kvhash-spill.md`.
+
 2026-08-09 · companion to `2026-08-09-kvhash-impact.md`
 · changes summarised in that note's first section
 

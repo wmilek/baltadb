@@ -104,5 +104,5 @@ larger than one slot), and inline storage off
 ## Running
 
 ```sh
-west twister -T key_value_db/tests/lib/containers -p native_sim --inline-logs
+west twister -T baltadb/tests/lib/containers -p native_sim --inline-logs
 ```

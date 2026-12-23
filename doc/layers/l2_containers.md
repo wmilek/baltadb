@@ -304,7 +304,7 @@ is built as a directory of sub-directories instead: two independent indices cut
 from one hash, `n` × `n` buckets, still a fixed geometry with no online resize.
 The caller does not choose depth; it declares a population in `map_config` and
 `create` derives the geometry, returning `-EINVAL` if it cannot honour the
-declaration (`doc/impl/l2_kvhash.md` §1.2).
+declaration (`doc/impl/l2_kvhash.md` §1.1).
 
 Lookup: hash key (CRC-32) → read root → (depth 2: read one sub-directory) →
 scan one bucket blob; with n/nbuckets small this is O(1) average, 2 flash reads

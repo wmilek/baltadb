@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 /**
- * @defgroup lib_rootreg rootreg — root registry (L1.5)
+ * @defgroup lib_rootreg rootreg — root registry (L1½)
  * @ingroup lib
  * @{
  *
