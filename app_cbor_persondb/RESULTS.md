@@ -202,6 +202,12 @@ cost of the fix rather than noise:
   the fix a replace left them resolving to a person who no longer listed them —
   a grant on a withdrawn credential. **10 % on the write path is what that
   correctness costs**, and the read path is untouched.
+- **`put` has since gone from 4.3 to 6.6 store operations**, after every `put`
+  figure in this file. It now looks up each card it lists and refuses one that
+  someone else holds. Same host, both builds, 8 000 persons on the two-level
+  `kvhash`, two runs each: 436 → 453 and 416 → 430 µs/op (+3–4 %), bytes read
+  +19–20 %, bytes written and erases identical. The first-run fill took
+  1 691 → 1 842 ms (+9 %, one run each). `check` is untouched.
 - **Flash operations per `check` read 274 here against 261 in earlier runs.**
   Not a regression and not the fix: per §3b, per-operation flash cost tracks how
   much superseded data sits in the sectors being walked — write history and
@@ -451,8 +457,8 @@ The convenient route is the Zephyr CI image, which is what
 
 ```
 docker run --rm -v "$PWD/..:/ws" -w /ws ghcr.io/zephyrproject-rtos/ci:latest bash -c \
-  'west init -l key_value_db && west update --narrow -o=--depth=1 && \
-   west build -p always -b nrf5340dk/nrf5340/cpuapp key_value_db/app_cbor_persondb \
+  'west init -l baltadb && west update --narrow -o=--depth=1 && \
+   west build -p always -b nrf5340dk/nrf5340/cpuapp baltadb/app_cbor_persondb \
               -t ram_report'
 ```
 
@@ -860,9 +866,12 @@ cost depends on the target bucket's fill state, which is not observable
 now performs one additional map get, to find which cards the stored version
 listed so a replace can unindex the ones it drops (`README.md` practice 5). On
 `native_sim` that measured +10 % (§4); on the DK a map get is ~7 ms, so expect
-`person_put` nearer **91 ms** and `card_assign` unchanged. The read side is
-untouched. A board re-run would settle it; the numbers above are marked rather
-than adjusted, because an estimate in a measured table is how §5a went wrong.
+`person_put` nearer **91 ms** and `card_assign` unchanged. It has since gained
+one more map get per card listed, to refuse a card someone else holds (§4): at
+the ~2.3 cards per person this benchmark samples, expect another ~16 ms. The
+read side is untouched. A board re-run would settle it; the numbers above are
+marked rather than adjusted, because an estimate in a measured table is how §5a
+went wrong.
 
 ### Not measured
 
@@ -1420,12 +1429,14 @@ learn that a card does not exist, 300× — but in absolute terms a miss is now
 *cheaper* than a hit (7.165 ms against 14.605 ms), because it stops after one
 lookup instead of two. The pre-merge framing had it the other way round.
 
-**Writes cost about four store operations, not three.** A person plus its ~2.49
-credentials is one read-old, one record write and one index write per card. The
-read-old is what makes a replace unindex the cards it drops; without it, a
-dropped card kept granting access (`README.md` practice 5). That is the price of
-the secondary index that makes R-D possible at all, plus the price of keeping it
-truthful, and both are paid on every enrollment.
+**Writes cost about seven store operations, not three.** A person plus its ~2.49
+credentials is one read-old, one record write, and one index lookup and one
+index write per card. The read-old is what makes a replace unindex the cards it
+drops; without it, a dropped card kept granting access. The lookups are what
+refuses a card someone else holds; without them, a put took it over and left its
+holder listing a card that no longer worked (`README.md` practice 5). That is
+the price of the secondary index that makes R-D possible at all, plus the price
+of keeping it truthful, and both are paid on every enrollment.
 
 ## 7. Cross-reboot persistence
 
@@ -2287,3 +2298,59 @@ High-performance mode needs #49's driver patch and
 nRF5340-DK. An nRF52840-DK that arrives with readback protection on must be
 unlocked first (`nrfutil device recover`, which erases its internal flash but
 not the MX25R).
+
+## 10c. XIAO nRF52840 Sense — 1 500 persons on a 2 MiB part
+
+The smallest store this app has run on: a quarter of the DKs' flash. 1 500
+persons fill it to 31.0 % live.
+
+### Setup
+
+- **Board:** Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840/sense`, Cortex-M4F
+  at 64 MHz, 256 KB RAM). Store on its external P25Q16H QSPI NOR: 2 MiB, 64 KB
+  blocks, 4 B writes. On UBI that is 32 PEBs and 22 blob_db buckets, against
+  128 and 118 on the DKs.
+- **Firmware:** `da2fb29` (main, format major 5), zephyr-ubi `v0.1.3`, Zephyr
+  `4a405846193f`, SDK 1.0.1, plus this app's
+  `boards/xiao_ble_nrf52840_sense.{conf,overlay}`. Bench-local only: a module
+  that resets into the bootloader on a 1200-baud touch and holds `main()`
+  until the USB console is open.
+- **Runs:** two, both `FRESH_START`, so both create and fill the store. Neither
+  is a steady-state run after a reboot, unlike run 2 of §10b.
+- **Footprint** (without the bench-local module): 136 652 B flash (16.9 % of the
+  788 KB application slot), 166 396 B RAM (63.5 %).
+
+Files: `results/xiao-nrf52840/xiao-n1500-da2fb29-run{1,2}.log`, raw console.
+
+### Results
+
+| | run 1 | run 2 |
+|---|--:|--:|
+| `open` (includes the format) | 2.17 s | 2.62 s |
+| `fill`, 1 500 persons, 6 commits | 204.4 s | 204.4 s |
+| `mutate` (64 assigned) | 8.22 s | 8.22 s |
+| `check` ms/op | 20.63 | 20.61 |
+| `byid` ms/op | 11.52 | 11.50 |
+| `miss` ms/op | 9.93 | 9.92 |
+| `put` ms/op | 149.9 | 150.0 |
+| `cbor` ms/op (no flash) | 1.210 | 1.210 |
+
+Both runs pass: 1 500 of 1 500 persons, `VERIFY PASS` before and after
+`mutate`, 0 bucket overflows, no `<err>`/`<wrn>`.
+
+- **Flash counters are identical in both runs, and equal `native_sim`'s** at
+  this geometry (2 MiB, 64 KB blocks, 4 B writes) on every bench line.
+- **Not comparable with §10a/§10b line by line**: scale, flash part, format
+  version and zephyr-ubi version all differ. `cbor`, which touches no flash, is
+  1.21 ms here against 1.15 ms on the nRF52840-DK in §10b.
+- **Not tested:** power loss during a write.
+
+### Reproducing
+
+```
+west build -p always -b xiao_ble/nrf52840/sense app_cbor_persondb \
+    -- -DCONFIG_APP_CBOR_PERSONDB_FRESH_START=y
+```
+
+The board has no debug probe: double-tap reset and copy `zephyr.uf2` to the
+drive that appears. The console is the board's own USB CDC ACM port.

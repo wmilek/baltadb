@@ -667,6 +667,10 @@ static int cmd_fill(const struct shell *sh, size_t argc, char **argv)
 	shell_print(sh, "%u written in %lld ms, %u/%u total, %u commits%s",
 		    f.written, (long long)f.ms, f.populated, f.target,
 		    f.batches, f.complete ? ", complete" : "");
+	if (f.skipped) {
+		shell_warn(sh, "%u skipped: someone else holds one of their cards",
+			   f.skipped);
+	}
 	if (f.enospc) {
 		shell_warn(sh, "%u bucket overflows (FINDINGS.md K2)", f.enospc);
 	}

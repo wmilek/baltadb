@@ -1,9 +1,9 @@
 /*
  * Resize native_sim's simulated flash to 16 MB and carve out an 8 MB
- * storage_partition for kv_db. Leaves the default mcuboot / slot partitions
+ * storage_partition for blob_db. Leaves the default mcuboot / slot partitions
  * in the first 1 MB intact so existing tooling expectations still hold.
  *
- * See doc/layers/l1_blob_db.md §1 "Capacity".
+ * See doc/impl/l1_bucketlog.md §2 "Storage layout".
  */
 
 &flashcontroller0 {

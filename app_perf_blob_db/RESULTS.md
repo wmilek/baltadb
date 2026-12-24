@@ -129,13 +129,87 @@ erases (about 0.5 s each), which dominated both and held main's ratio to
   64 KiB. The mount rows above are from before that change and have not been
   re-measured.
 
+## Format major 5 — XIAO nRF52840 Sense, 2 MiB (`da2fb29`)
+
+- **Board:** Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840/sense`, Cortex-M4F
+  at 64 MHz, 256 KB RAM). Store on its external P25Q16H QSPI NOR: 2 MiB, 64 KB
+  blocks, 4 B writes. On UBI that is 32 PEBs and 22 blob_db buckets, against
+  128 and 118 on the DKs.
+- **Firmware:** `da2fb29` (main, format major 5), zephyr-ubi `v0.1.3`, Zephyr
+  `4a405846193f`, SDK 1.0.1, plus this app's
+  `boards/xiao_ble_nrf52840_sense.{conf,overlay}`. Bench-local only: a module
+  that resets into the bootloader on a 1200-baud touch and holds `main()`
+  until the USB console is open.
+- **Config:** `CONFIG_BLOB_DB_LARGE_PAYLOADS=y`, default N_OPS, and
+  `CONFIG_LOG_BUFFER_SIZE=8192` so the USB console drops nothing.
+- **Runs:** two in a row. The store was formatted once, before run 1; run 2
+  started on the store run 1 left behind. Both end in `all phases passed`.
+- **Logs:** `results/xiao-nrf52840/xiao-da2fb29-run{1,2}.log`.
+
+The DK column is the major-5 build of the section above (`2254b8d`). It is an
+earlier commit, so read the comparison as approximate.
+
+| phase | XIAO run 1 | XIAO run 2 | nRF52840-DK | erases XIAO / DK | bytes read XIAO / DK |
+|---|--:|--:|--:|--:|--:|
+| mount empty | 47 ms | 110 ms | — | 0 / 0 | — |
+| prepend | 13.5 ms | 17.8 ms | 10.3 ms | 21 / 100 | 140 500 / 130 384 |
+| read | 970 µs | 970 µs | 500 µs | 0 / 0 | 17 866 / 8 650 |
+| update | 4.45 ms | 4.47 ms | 1.40 ms | 0 / 0 | 37 456 / 17 176 |
+| append | 11.7 ms | 11.6 ms | 390.5 ms | 21 / 100 | 30 298 / 16 294 |
+| mount list | 81 ms | 81 ms | — | 0 / 0 | — |
+| lg write | 720.8 ms | 720.0 ms | 15 066.0 ms | 21 / 117 | 8 084 / 2 744 |
+| lg rewrite | 673.5 ms | 674.0 ms | 345.8 ms | 0 / 0 | 49 104 / 16 248 |
+| lg read | 2595 µs | 2595 µs | 1585 µs | 0 / 0 | 9 508 848 / 8 753 112 |
+| lg pread q0 | 5875 µs | 5875 µs | 2968 µs | 0 / 0 | 106 912 / 89 440 |
+| lg pread q1 | 6000 µs | 6031 µs | 3031 µs | 0 / 0 | 109 246 / 91 522 |
+| lg pread q2 | 6250 µs | 6281 µs | 3437 µs | 0 / 0 | 109 318 / 91 366 |
+| lg pread q3 | 6093 µs | 6062 µs | 3437 µs | 0 / 0 | 109 172 / 91 028 |
+| lg pwrite | 37.8 ms | 37.8 ms | 16.8 ms | 0 / 0 | 137 736 / 99 696 |
+| mount large | 73 ms | 73 ms | — | 0 / 0 | — |
+| churn | 12.06 ms | 12.05 ms | 8.93 ms | 9 / 8 | 1 784 144 / 1 769 364 |
+| mount churn | 228 ms | 227 ms | — | 0 / 0 | — |
+
+The DK's mount times are left out: they predate the binary search for the log's
+end.
+
+- **`append` is 33× and `lg write` 21× faster than on the DK**, for two reasons.
+  There are fewer buckets to format (21 erases against 100 and 117), and each
+  one is cheaper: `append` spends at most 56 ms per erase here, all other work
+  included, against 390 ms.
+- **Everything without a bucket format is 1.4–3.2× slower.** Part of that is
+  geometry: with 22 buckets in place of 118 a lookup walks more slots, so
+  `read` fetches 2.1× the bytes and takes 1.9× the time. `update` (2.2× the
+  bytes, 3.2× the time) and `lg rewrite` are not explained by that alone. The
+  flash part's own costs have not been measured (`app_perf_l0` has not run on
+  this board).
+- **The runs agree within 1.5 %, except `prepend` (+31 %) and `mount empty`.**
+  `prepend`'s `io` and `why` lines are identical in both runs, so its extra
+  0.42 s is spent below blob_db's counters. Run 1 started on a freshly formatted
+  store, run 2 on a used one; a likely cause is UBI erasing blocks that run 1
+  found already erased. Not confirmed.
+- **Flash counters are otherwise identical between the runs**; only
+  `mount empty` differs, by one read (18 against 19).
+
+### Reproducing
+
+```
+west build -p always -b xiao_ble/nrf52840/sense app_perf_blob_db \
+    -- -DCONFIG_BLOB_DB_LARGE_PAYLOADS=y -DCONFIG_LOG_BUFFER_SIZE=8192
+```
+
+The board has no debug probe: double-tap reset and copy `zephyr.uf2` to the
+drive that appears. The console is the board's own USB CDC ACM port.
+
+A store formatted without `CONFIG_BLOB_DB_LARGE_PAYLOADS=y` mounts, but the
+64 KB phases then fail with `-EINVAL`: format it with this build's options.
+
 ## 1.1.0 — first board run (`65700a8`)
 
 The phases 1.1.0 added, measured on the nRF5340-DK. Source: the hardware
-report on wmilek/key_value_db#53 ([comment][hw-1.1.0]); only its summary
+report on wmilek/baltadb#53 ([comment][hw-1.1.0]); only its summary
 tables were posted, so there is no raw capture for this run below.
 
-[hw-1.1.0]: https://github.com/wmilek/key_value_db/pull/53#issuecomment-6155070727
+[hw-1.1.0]: https://github.com/wmilek/baltadb/pull/53#issuecomment-6155070727
 
 What 1.1.0 added:
 

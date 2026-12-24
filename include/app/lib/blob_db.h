@@ -102,7 +102,7 @@ extern "C" {
  * `blob_db_format()` discards the store; the build that wrote it reads it
  * normally.
  *
- * See `doc/layers/l1_blob_db.md` for the on-flash format, algorithms, and crash
+ * See `doc/impl/l1_bucketlog.md` for the on-flash format, algorithms, and crash
  * recovery details.
  */
 
@@ -385,7 +385,7 @@ bool blob_db_exists(uint64_t id);
  * @brief Count the number of live blobs in the store.
  *
  * O(n²) in entry count — intended for diagnostics / fsck, not a hot
- * path. See `doc/layers/l1_blob_db.md` §11 for cost details.
+ * path. See `doc/impl/l1_bucketlog.md` §5 for cost details.
  *
  * It has no error to return. A bucket that cannot be read counts nothing, and
  * one that holds a slot this build cannot read (see @ref blob_db_foreign)

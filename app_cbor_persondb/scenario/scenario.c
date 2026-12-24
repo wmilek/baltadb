@@ -140,6 +140,7 @@ int scenario_fill(struct scenario *s, uint32_t budget,
 	}
 
 	while (populated < s->n_persons && out->written < budget) {
+		uint32_t skipped = 0;
 		uint32_t batch = MIN(MIN((uint32_t)FILL_BATCH,
 					 s->n_persons - populated),
 				     budget - out->written);
@@ -147,6 +148,18 @@ int scenario_fill(struct scenario *s, uint32_t budget,
 		for (uint32_t i = 0; i < batch; i++) {
 			dataset_person(populated + i, rev, s->n_persons, &p);
 			rc = persondb_person_put(s->db, &p);
+			if (rc == -EEXIST) {
+				/* One of this person's generated cards was
+				 * assigned to someone else by hand (persondb
+				 * card assign) before the fill got here. The
+				 * dataset never produces it. Skipped as in
+				 * scenario_mutate(), or no later fill could get
+				 * past this person. */
+				LOG_WRN("fill: index %u skipped: %d",
+					populated + i, rc);
+				skipped++;
+				continue;
+			}
 			if (rc != 0) {
 				LOG_ERR("put person %u: %d", populated + i, rc);
 				goto done;
@@ -154,7 +167,8 @@ int scenario_fill(struct scenario *s, uint32_t budget,
 		}
 
 		populated += batch;
-		out->written += batch;
+		out->written += batch - skipped;
+		out->skipped += skipped;
 
 		/* Commit the batch. Everything before this point is already on
 		 * flash and idempotent, so a crash costs at most one batch of

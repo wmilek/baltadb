@@ -1090,17 +1090,17 @@ draft implementation and will be reworked against the final API; the
 12. compaction drops tombstones/overrides; preserves all live ids
 13. simulated mid-compaction crash recovers from the scratch seal alone,
     whatever the master holds, with no master write
+14. scale: 100 k blobs, random subset round-trips (Kconfig-gated)
+15. batch ops (`BLOB_DB_MULTI`): `multi_get`/`multi_exists`/`multi_delete`
+    over a mixed set (present, missing, dead ids) — per-element results
+    match the scalar path, array not reordered, and a large batch reads each
+    bucket at most once (assert read count ≤ N)
 16. master log (`src/master_log.c`): the format's image of both sectors;
     records erase nothing; rotation; a failed record write rotates; geometry,
     suite and unknown feature bits refused in either sector; mount's doubt
     rules and the one write that ends each; power cuts at every byte of a
     record append and of a rotation (`src/power_cut.c`); the whole suite with a
     3-record log (`*.master_log_tiny`)
-14. scale: 100 k blobs, random subset round-trips (Kconfig-gated)
-15. batch ops (`BLOB_DB_MULTI`): `multi_get`/`multi_exists`/`multi_delete`
-    over a mixed set (present, missing, dead ids) — per-element results
-    match the scalar path, array not reordered, and a large batch reads each
-    bucket at most once (assert read count ≤ N)
 
 ## 12. End-to-end verification
 

@@ -15,6 +15,15 @@ extern "C" {
 #endif
 
 /**
+ * @defgroup lib_container_kvhash kvhash — hash map container (L2)
+ * @ingroup lib
+ * @{
+ * @brief A Map container: a directory of bucket ids (one or two levels) over
+ *        packed bucket blobs, with large keys and values spilled to blobs
+ *        of their own.
+ */
+
+/**
  * @brief kvhash's Map provider — O(1) hash-bucket container.
  *
  * Bind this into an L3 interface via its @ref map_ops. See kvhash.c for the
@@ -35,8 +44,13 @@ extern const struct map_ops kvhash_map_ops;
  * Initialised from CONFIG_BLOB_CONTAINER_KVHASH_KEY_INLINE_MAX and
  * CONFIG_BLOB_CONTAINER_KVHASH_VAL_INLINE_MAX. Values above 32767 are
  * clamped to 32767 (never spill).
+ *
+ * @param key_max longest key, in bytes, kept inline in its bucket
+ * @param val_max longest value, in bytes, kept inline in its bucket
  */
 void kvhash_set_inline_max(size_t key_max, size_t val_max);
+
+/** @} */
 
 #if defined(CONFIG_BLOB_CONTAINER_KVHASH_TEST_HOOKS)
 /**

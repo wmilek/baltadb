@@ -263,6 +263,55 @@ list.get checksum: 0xac6a5f02
 live blobs at end: 1 (expect 1 — the empty registry alone)
 ```
 
+## XIAO nRF52840 Sense, 2 MiB (`da2fb29`)
+
+v1.1.0 on format major 5 and the UBI backend.
+
+- **Board:** Seeed XIAO nRF52840 Sense (`xiao_ble/nrf52840/sense`, Cortex-M4F
+  at 64 MHz, 256 KB RAM). Store on its external P25Q16H QSPI NOR: 2 MiB, 64 KB
+  blocks, 4 B writes. On UBI that is 32 PEBs and 22 blob_db buckets, against
+  128 and 118 on the DKs.
+- **Firmware:** `da2fb29` (main, format major 5), zephyr-ubi `v0.1.3`, Zephyr
+  `4a405846193f`, SDK 1.0.1, plus this app's
+  `boards/xiao_ble_nrf52840_sense.{conf,overlay}`. Bench-local only: a module
+  that resets into the bootloader on a 1200-baud touch and holds `main()`
+  until the USB console is open.
+- **Runs:** two in a row; the store was formatted once, before run 1.
+- **Logs:** `results/xiao-nrf52840/xiao-da2fb29-run{1,2}.log`.
+
+ms per op:
+
+| operation | map, run 1 | map, run 2 | list, run 1 | list, run 2 |
+|---|--:|--:|--:|--:|
+| `insert` | **25.7** | **67.2** | 27.7 | 27.7 |
+| `get` | 3.58 | 3.56 | 3.08 | 3.05 |
+| `overwrite` | 37.2 | 37.2 | 10.2 | 10.2 |
+| `remove` | 52.2 | 52.8 | 37.5 | 37.6 |
+| `cleanup` | 41 | 36 | 23 | 21 |
+| `next` | — | — | 1.34 | 1.34 |
+| `prev` | — | — | 4.87 | 5.20 |
+
+Both runs end with checksum `0xac6a5f02` for both containers, the value every
+other build gives, and 1 live blob. No `<err>`/`<wrn>`.
+
+- **`map.insert` does not repeat**: 0.42 s more over its 10 ops in run 2.
+  `app_perf_blob_db` loses the same 0.42 s in its first insert phase when it
+  starts on a used store, with identical flash counters; see its
+  `RESULTS.md`. This build has no `io` lines, so it cannot confirm that here.
+- `map.cleanup`, `list.cleanup` and `list.prev` differ by 7–12 %. The two
+  cleanups are single ops.
+- **These are 10-op phases on a nearly empty store**: use them for correctness
+  and order of magnitude.
+
+### Reproducing
+
+```
+west build -p always -b xiao_ble/nrf52840/sense app_perf_mc
+```
+
+The board has no debug probe: double-tap reset and copy `zephyr.uf2` to the
+drive that appears. The console is the board's own USB CDC ACM port.
+
 ## The map on hardware (v1.0.0)
 
 **Stale: superseded by the v1.1.0 numbers above.** The captures below

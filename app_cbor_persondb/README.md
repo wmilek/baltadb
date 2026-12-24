@@ -21,6 +21,7 @@ measured numbers are in **[`RESULTS.md`](RESULTS.md)**.
 west build -b native_sim app_cbor_persondb && ./build/zephyr/zephyr.exe --flash=db.bin
 west build -b nrf5340dk/nrf5340/cpuapp app_cbor_persondb && west flash
 west build -b nrf52840dk/nrf52840 app_cbor_persondb && west flash   # RESULTS.md §10b
+west build -b xiao_ble/nrf52840/sense app_cbor_persondb          # UF2 bootloader, RESULTS.md §10c
 ```
 
 ---
@@ -119,6 +120,16 @@ person who no longer listed it — the fail-open outcome of row 1, reached with 
 crash at all, by two ordinary calls. If a record has indexed attributes, "insert
 or replace" means read the old one and diff it. Costs a get; see `RESULTS.md` §4
 for what that is worth (10 % of the write path).
+
+**Delete an index entry only for the record it names.** A record that lists a
+card is not proof that its person holds it: after a power cut leaves the card
+listed and unindexed, someone else can be given it, and the first record still
+lists it. Rows 2–4 therefore read the entry before deleting it and leave one
+naming somebody else alone. This app used to delete on the record's word, so
+editing one person could kill another person's working card. For the same reason
+a put or an assign that lists a card someone else holds is refused with
+`-EEXIST` before its first write; taking it over would need a third write, and
+no order of the three is both fail-safe and repairable.
 
 **Fail-safe is not the same property as repairable.** Ordering buys you the
 first: every crash point denies. It does not buy the second, and the two get
