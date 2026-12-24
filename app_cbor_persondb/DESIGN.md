@@ -149,7 +149,7 @@ Consequences that drive the design:
 | **F2** | The schema carries id, display fields, a validity window, a PIN hash, permissions as an **array of text strings**, and card IDs as an **array of text strings**. | R-C2, R-C3 |
 | **F3** | A **credential index** maps card ID → person id, because without it a card cannot be resolved at all (C1). It stores the person id and nothing else. | R-D, no-premature-optimization |
 | **F4** | The person record is the single authoritative copy of permissions. | correctness |
-| **F5** | Card assignment writes the person record **first**, the index **second**; revocation deletes the index **first**, the person **second**. Either crash point leaves a *deny*. | C8, P7 |
+| **F5** | Card assignment writes the person record **first**, the index **second**; revocation deletes the index **first**, the person **second**. Either crash point leaves a *deny*. An index entry is deleted only on behalf of the person it names, and a card held by someone else is refused, never taken over. | C8, P7 |
 | **F6** | Every record is a pure function of its index, so any record is re-derivable and verifiable without shadow state. | C1, P3 |
 | **F7** | Scale is **fixed at 8 000 persons** (§6.5), in one map sized so no bucket approaches C2's ceiling. The count is a constant of the benchmark, never re-derived from geometry, and never raised to chase the K13 ceiling at 9 670. | R-E, R-J |
 | **F7a** | Fill percentage is an **output**, never an input. Nothing in the app is computed from the partition size. | R-E (§6.3) |
@@ -650,10 +650,10 @@ The storage shapes it as much as the other frontends:
 - After every write it reads the person back from the store, and the status
   line shows the return code and the time the write took. It never patches the
   screen from RAM.
-- A person is added with `persondb_person_add()`, which refuses a taken id and
-  a card someone already holds — `persondb_person_put()` would overwrite or
-  steal — and only at or above `ui_tui_config.new_id_min`. Their cards are
-  added afterwards in the cards pane.
+- A person is added with `persondb_person_add()`, which refuses a taken id —
+  `persondb_person_put()` would overwrite it — and only at or above
+  `ui_tui_config.new_id_min`. Their cards are added afterwards in the cards
+  pane.
 - Cards are removed with `persondb_card_revoke_from()`, never the card-only
   revoke: the screen knows the person, so a removal cut short by a power loss
   is finished by repeating it.
@@ -665,7 +665,9 @@ The storage shapes it as much as the other frontends:
   hand edit made unreachable: deleted, brought to five cards so the temporary
   card has no slot, or holding nothing while the temporary card's id was
   given to someone else. The dataset produces none of these, and stopping
-  would fail every later round at the same person.
+  would fail every later round at the same person. `fill` skips, for the same
+  reason, a dataset person one of whose cards was given to someone else before
+  the fill reached them; `verify` then reports that person as missing.
 
 **`sample.yaml`.**
 
