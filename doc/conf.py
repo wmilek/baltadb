@@ -49,3 +49,38 @@ html_extra_path = ['_extra']
 html_baseurl = 'https://wmilek.github.io/baltadb/'
 sitemap_url_scheme = '{link}'
 sitemap_excludes = ['search.html', 'genindex.html']
+
+# Search Console keeps reporting the github.io sitemap.xml as unreadable
+# although it is valid and Google's live URL test fetches it. Others with
+# the same problem got through with a renamed copy or a plain-text sitemap,
+# so the build also publishes the same page list as sitemap-docs.xml (an
+# identical copy) and sitemap.txt (one URL per line). Each is submitted in
+# Search Console separately; drop the ones that turn out not to be needed.
+
+
+def _publish_sitemap_variants(app, exception):
+    if exception is not None or app.builder.format != 'html':
+        return
+
+    import shutil
+    import xml.etree.ElementTree as ET
+    from pathlib import Path
+
+    outdir = Path(app.outdir)
+    sitemap = outdir / app.config.sitemap_filename
+    if not sitemap.exists():
+        return
+
+    shutil.copyfile(sitemap, outdir / 'sitemap-docs.xml')
+
+    ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}
+    urls = [loc.text.strip()
+            for loc in ET.parse(sitemap).getroot().findall('s:url/s:loc', ns)]
+    (outdir / 'sitemap.txt').write_text(''.join(u + '\n' for u in urls),
+                                        encoding='utf-8')
+
+
+def setup(app):
+    # After sphinx-sitemap's own build-finished handler (default priority
+    # 500), which writes sitemap.xml.
+    app.connect('build-finished', _publish_sitemap_variants, priority=900)
