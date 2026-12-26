@@ -1,19 +1,33 @@
 # app_diag — BaltaDB diagnostics
 
-A shell for looking inside a BaltaDB store: what the partition holds, which
-objects are live, what structure each one is, and whether the store mounts.
-It is also how a store's content is taken off a device and put back.
+A firmware for looking inside a BaltaDB store: what the partition holds, which
+objects are live, what structure each one is, and whether the store mounts. It
+is also how a store's content is taken off a device, examined and put back.
 
-## Two parts: on the device and on the host
+## Three ways to use it
+
+1. **An interactive shell on the device.** Flash `app_diag` in place of the
+   product firmware, open the board's console, and type commands: mount the
+   store, look at its buckets, objects and structures, maintain or format it
+   ([how](#1-an-interactive-shell-on-the-device)).
+2. **The device, with a host script for the bigger jobs.** The device prints;
+   `scripts/blob_db_export.py` on the host collects a console capture, checks
+   it, unpacks every object into files, and turns them back into commands that
+   restore the store on a device or in an image
+   ([how](#2-the-device-with-the-host-script)).
+3. **The same build on `native_sim`, on dumps.** Built for the host, the very
+   same firmware opens a partition image as its flash, so a dump taken from a
+   device is examined, exported or restored on a PC with the same commands
+   ([how](#3-the-same-build-on-native_sim-on-dumps)).
 
 ```
         ON THE DEVICE                                  ON THE HOST
  ┌─────────────────────────────┐              ┌──────────────────────────────────┐
- │ app_diag firmware           │  raw flash   │ app_diag built for native_sim    │
- │ nRF5340-DK · nRF54L15-DK    │  dump (probe)│ the same shell, on an image file │
+ │ app_diag firmware           │  L0: raw     │ app_diag built for native_sim    │
+ │ nRF5340-DK · nRF54L15-DK    │  image       │ the same shell, on an image file │
  │                             │ ───────────► │   ./zephyr.exe --kvdb=image.bin  │
- │ shell on the console UART,  │              │                                  │
- │ working on the live store   │  export      │ scripts/blob_db_export.py        │
+ │ shell on the console,       │              │                                  │
+ │ working on the live store   │  L1: export  │ scripts/blob_db_export.py        │
  │                             │  capture     │ checks and unpacks an export     │
  │                             │ ───────────► │ capture, and turns it back into  │
  │                             │ ◄─────────── │ import commands for either shell │
@@ -21,24 +35,19 @@ It is also how a store's content is taken off a device and put back.
  └─────────────────────────────┘              └──────────────────────────────────┘
 ```
 
-- **On the device**, `app_diag` is a firmware image you flash in place of the
-  product firmware. Its shell runs on the board's console and works on the
-  store in the board's flash.
-- **On the host**, the very same firmware is built for `native_sim`. Its
-  simulated flash device is the storage partition and nothing else, so the
-  file backing it *is* a partition image: a dump read from a device with a
-  debug probe opens unchanged, and an image made on the host can be programmed
-  back.
-- **The host script** `scripts/blob_db_export.py` is the other half of
-  `blob_db export` and `blob_db import`. It checks a console capture, unpacks
-  the objects into files, and turns a capture or a directory of files back
-  into import commands.
-
 Both shells run the same code, so every command below works in both places,
 and the host reads the format with the library that wrote it: there is no
 second implementation of the format to drift from the first. The plan this is
 the first step of is
 [`doc/proposals/2026-11-02-kvdb-tools.md`](../doc/proposals/2026-11-02-kvdb-tools.md).
+
+## Dumps at three levels
+
+| Level | What it holds | How to take it | What it is good for |
+|---|---|---|---|
+| **L0 — the partition** | every byte of the storage partition: UBI or the raw layout, live data, garbage, the master sectors | read the partition range with a debug probe (`flash read` on the shell is the slow fallback) | byte-exact post-mortem: the image opens unchanged in the `native_sim` build, which can then mount it, inspect it or export it. Only a build with the same geometry and format reads it |
+| **L1 — the objects** | every live `blob_db` object with its id, and `next_id`: no layout, no garbage | `blob_db export`, collected by the host script | moving content: checked line by line, unpacked into files, edited, and restored with every id kept, into another geometry, the other back end or a later format |
+| **L2 — the structures** | what the objects mean: the root registry, kvdb and blobfs stores, persondb, hash maps and their buckets, logs and their entries | `diag roots`, `diag scan`, `diag show <id>` | reading the data as the application sees it, and spotting a structure that is unbound, suspect or written by older firmware. A decoded view: it is read, not restored |
 
 ## Commands
 
@@ -141,7 +150,7 @@ geometry this build does not read; `-EIO` means a flash error, or no usable
 master on a partition that is not blank. The reply lists what each refusal
 can mean and the remedy, and the log line above it says which one happened.
 
-## On the device
+## 1. An interactive shell on the device
 
 Build for the board, flash it, and open the board's console.
 
@@ -151,8 +160,7 @@ west flash -d build/diag_dk
 ```
 
 - **nRF5340-DK:** the shell is on the console UART. The storage partition is
-  the first 8 MB of the external MX25R64 on QSPI. A raw dump of that range
-  opens unchanged in the host build.
+  the first 8 MB of the external MX25R64 on QSPI.
 - **nRF54L15-DK** (`-b nrf54l15dk/nrf54l15/cpuapp`): the shell is on the first
   VCOM. The storage partition is the whole MX25R64 (8 MB, 64 KB erase blocks),
   which on this board is on SPI00, so its write block is 1 B. An image from
@@ -160,33 +168,15 @@ west flash -d build/diag_dk
   build, nor the other way round. The SoC's internal `storage_partition` is
   removed, so `storage` names the external part only.
 
-On a device, send `import` lines one at a time, each after the previous reply:
-the shell has no flow control on its input. A device build stages one slot's
-payload per object by default (`CONFIG_BLOB_DB_SHELL_IMPORT_BUF_SIZE`).
+A session starts unmounted. Mount, then look from the bottom up:
 
-## On the host
-
-```bash
-west build -b native_sim -d build/diag baltadb/app_diag
-./build/diag/zephyr/zephyr.exe --kvdb=storage.bin
-```
-
-- Always pass `--kvdb=<image>`; without it the store uses `flash1.bin` in the
-  current directory. A file that does not exist is created and erased (8 MB
-  of `0xff`). `--kvdb_in_ram` works on a blank in-RAM device and writes no
-  file.
-- The shell is on the terminal, so commands can be piped in, and
-  `-stop_at=<seconds>` ends the run.
-- `kernel reboot cold` re-runs the tool with the same arguments, so the image
-  carries across it; each reboot starts the run, and `-stop_at`, from zero.
-- Mounting may write to the image: copy it first if it must stay as it was.
-
-### Inspect an image
-
-```bash
-printf 'blob_db mount\nblob_db info\ndiag roots\ndiag scan\n' | \
-  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=2
-```
+| Type | To see |
+|---|---|
+| `blob_db mount` | mount the store (nothing is mounted before) |
+| `blob_db info` · `blob_db stats` | L1: the format, the geometry, and how full the store and its buckets are |
+| `diag roots` | L2: what the root registry points at |
+| `diag show <id>` | one object, decoded |
+| `blob_db dump <id>` | the same object's raw bytes |
 
 ```
 kvdb:~$ diag roots
@@ -204,30 +194,110 @@ kvdb:~$ diag show 6 kvbucket
   [0] "wifi.psk" = spilled 100 B -> 5
 ```
 
-### Take the content off and put it back
+## 2. The device with the host script
 
-Export from either shell into a capture, check it, and unpack it:
+The device prints an L1 dump on its console; the host script does the rest.
+
+**Take the content off.** Log the console to a file with any serial terminal,
+for example `picocom -b 115200 --logfile dump.log /dev/ttyACM0`, and type:
+
+```
+kvdb:~$ blob_db mount
+kvdb:~$ blob_db export
+```
+
+**Check it, and fetch again what was damaged.** Each line carries its own
+CRC, so log output printed between or inside the lines does no harm: `verify`
+drops a damaged line and prints the command that sends its data again.
+
+```bash
+python3 baltadb/scripts/blob_db_export.py verify dump.log
+# prints, for example:
+#   1 lines failed their CRC and were dropped
+#   problem: id 41: bytes 64..95 missing
+#   resend with:
+#     blob_db export 41 64 32
+```
+
+Type the commands it lists in a session logged to `resend.log`, then pass
+both captures; they are merged:
+
+```bash
+python3 baltadb/scripts/blob_db_export.py verify dump.log resend.log
+```
+
+**Unpack the objects** into `store/<id>.bin` and `store/manifest.json`, to read,
+compare or edit them:
+
+```bash
+python3 baltadb/scripts/blob_db_export.py extract dump.log resend.log -o store/
+```
+
+**Put it back.** `commands` turns a capture, or a directory edited or made by
+hand, into `blob_db import` lines; `--format` starts with `blob_db format yes`:
+
+```bash
+python3 baltadb/scripts/blob_db_export.py commands --format store/ > restore.txt
+```
+
+On a device, send the lines in `restore.txt` one at a time, each after the
+previous reply (`A` accepted, `N` refused): the shell has no flow control on
+its input, and the script does not drive a serial console yet. A device build
+stages one slot's payload per object by default
+(`CONFIG_BLOB_DB_SHELL_IMPORT_BUF_SIZE`). Into an image on the host, restoring
+is a pipe (next section).
+
+## 3. The same build on `native_sim`, on dumps
+
+```bash
+west build -b native_sim -d build/diag baltadb/app_diag
+./build/diag/zephyr/zephyr.exe --kvdb=storage.bin
+```
+
+- Always pass `--kvdb=<image>`; without it the store uses `flash1.bin` in the
+  current directory. A file that does not exist is created and erased (8 MB
+  of `0xff`). `--kvdb_in_ram` works on a blank in-RAM device and writes no
+  file.
+- The shell is on the terminal, so commands can be piped in, and
+  `-stop_at=<seconds>` ends the run.
+- `kernel reboot cold` re-runs the tool with the same arguments, so the image
+  carries across it; each reboot starts the run, and `-stop_at`, from zero.
+- Mounting may write to the image: copy it first if it must stay as it was.
+- In this build the store's flash device is `flash-controller@80000000`, for
+  the `flash` commands.
+
+**An L0 image from a device.** A raw dump of the nRF5340-DK's partition range
+opens unchanged. Look at it before mounting, then mount and go up the levels:
+
+```bash
+printf 'flash read flash-controller@80000000 0 32\n' | \
+  ./build/diag/zephyr/zephyr.exe --kvdb=device.bin -stop_at=2
+cp device.bin work.bin
+printf 'blob_db mount\nblob_db info\ndiag roots\ndiag scan\n' | \
+  ./build/diag/zephyr/zephyr.exe --kvdb=work.bin -stop_at=2
+```
+
+**From L0 to L1.** Export the objects of an image, then check and unpack them
+with the script, as in the previous section:
 
 ```bash
 printf 'blob_db mount\nblob_db export\n' | \
-  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=10 > dump.log
-python3 baltadb/scripts/blob_db_export.py verify dump.log
+  ./build/diag/zephyr/zephyr.exe --kvdb=work.bin -stop_at=10 > dump.log
 python3 baltadb/scripts/blob_db_export.py extract dump.log -o store/
 ```
 
-Each line carries its own CRC, so log output printed between or inside the
-lines does no harm. Restoring into a new image is a pipe; `-no-rt` runs the
-simulation as fast as the host can:
+**From L1 back to an image.** Restore a capture or a directory into a new
+image; `-no-rt` runs the simulation as fast as the host can:
 
 ```bash
-python3 baltadb/scripts/blob_db_export.py commands --format dump.log | \
+python3 baltadb/scripts/blob_db_export.py commands --format store/ | \
   ./build/diag/zephyr/zephyr.exe --kvdb=restored.bin -no-rt -stop_at=600
 ```
 
-The same works from `store/` after editing it, or from a directory made by
-hand. A dump holds objects, not sectors, so the restoring build may differ
-from the one that exported: another geometry, the other back end, a later
-format. The host build stages objects of up to 128 KB.
+A dump holds objects, not sectors, so the restoring build may differ from the
+one that exported: another geometry, the other back end, a later format. The
+host build stages objects of up to 128 KB. An image made this way can be
+programmed back to a board with the same geometry.
 
 ## The build must match the image
 
