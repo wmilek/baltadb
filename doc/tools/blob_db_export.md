@@ -150,5 +150,5 @@ python3 scripts/blob_db_export.py pack store/ > dump.txt
 python3 scripts/blob_db_export.py commands --format store/ > restore.txt
 ```
 
-On `native_sim`, the restore is a pipe (§ "On the host" in `app_diag/README.md`).
+On `native_sim`, the restore is a pipe (§ 3 "The same build on `native_sim`, on dumps" in `app_diag/README.md`).
 Driving a device's serial console line by line is not in the script yet.
