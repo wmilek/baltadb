@@ -153,8 +153,10 @@ the caller's own integrity check.
 3. **One commit point per mutation** — append = bind entry; eviction = the
    root write. ✓
 4. **O(1) steady-state RAM** — handle is a few integers; no per-entry RAM. ✓
-5. **Bounded stack** — one payload buffer + a ≤ K-id eviction run buffer;
-   walks are iterative and ≤ K between checkpoints. ✓
+5. **Bounded stack** — a ≤ K-id eviction run buffer; walks are iterative
+   and ≤ K between checkpoints. ✓
+6. **Shared working memory** — the one payload buffer an entry read or write
+   needs is the containers' shared scratch, not the stack. ✓
 
 ## 10. Open items
 

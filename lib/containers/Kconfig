@@ -4,6 +4,24 @@
 menu "Containers (L2)"
 	depends on BLOB_DB
 
+config BLOB_CONTAINERS_COMMON
+	bool
+	help
+	  Code and memory shared by every L2 container
+	  (lib/containers/common): the working buffers -- two payload-sized
+	  buffers (2 x BLOB_DB_MAX_PAYLOAD_LEN of .bss), paid once for the
+	  layer however many containers are linked in; rules of use in
+	  container_scratch.h -- and the helpers for the blobs a container
+	  owns (container_part.h). Selected by each container that uses it.
+
+config BLOB_CONTAINERS_TEST_HOOKS
+	bool
+	select BLOB_CONTAINERS_COMMON
+	help
+	  One power-cut counter for every container's flash writes
+	  (container_test_cut_after). Selected by each container's own test
+	  hooks option. Test builds only.
+
 config BLOB_CONTAINERS_INTENT
 	bool "Shared intent helper (named new[] / del[] ids)"
 	help
@@ -15,6 +33,7 @@ config BLOB_CONTAINERS_INTENT
 config BLOB_CONTAINER_LOGRING
 	bool "logring — bounded per-entry log container"
 	select ENTROPY_GENERATOR
+	select BLOB_CONTAINERS_COMMON
 	help
 	  A log-specialized container: a forward-linked chain of per-entry
 	  i-nodes with pre-reserved ids, so an append writes one new blob and
@@ -49,11 +68,45 @@ endif
 
 config BLOB_CONTAINER_SEQ
 	bool "seq — sparse indexed array container"
+	select BLOB_CONTAINERS_COMMON
 	help
 	  Sequence shape (seq_ops): a fixed-capacity array of slots, each
-	  empty or holding one element blob, addressed by index — slot tables,
-	  arrays of container roots, records read back by position.
-	  NOT YET IMPLEMENTED — skeleton only.
+	  empty or holding one element, addressed by index — slot tables,
+	  arrays of container roots, records read back by position. A small
+	  element is stored in its slot, a larger one in a blob of its own.
+	  One or two levels of slot arrays, chosen at create from the
+	  declared capacity. Every mutation has one commit point and needs no
+	  intent blob. See doc/layers/l2_containers.md §4.1 and
+	  doc/impl/l2_seq.md.
+
+if BLOB_CONTAINER_SEQ
+
+config BLOB_CONTAINER_SEQ_INLINE_MAX
+	int "Largest element stored inline in its slot (bytes)"
+	default 7
+	range 0 7
+	help
+	  An element of at most this many bytes is stored in its 8-byte slot
+	  instead of a blob of its own: no blob, no per-blob overhead on
+	  flash, one read fewer on get. The price is that writing it
+	  rewrites the slot's whole array (its leaf, or the root at depth
+	  1) rather than only the element.
+
+	  0 gives every element but an empty one a blob of its own. A write
+	  policy only: either kind of slot reads back under any setting, and
+	  a slot that holds a blob keeps it, whatever is written there later.
+
+config BLOB_CONTAINER_SEQ_TEST_HOOKS
+	bool "Test hooks (power cuts)"
+	select BLOB_CONTAINERS_TEST_HOOKS
+	help
+	  Exposes seq_test_cut_after, so a test can cut power between any
+	  two of seq's flash writes. Test builds only.
+
+module = BLOB_CONTAINER_SEQ
+module-str = BLOB_CONTAINER_SEQ
+source "subsys/logging/Kconfig.template.log_config"
+endif
 
 config BLOB_CONTAINER_KVLIST
 	bool "kvlist — O(n) map container"
@@ -63,6 +116,7 @@ config BLOB_CONTAINER_KVLIST
 
 config BLOB_CONTAINER_KVHASH
 	bool "kvhash — O(1) map container"
+	select BLOB_CONTAINERS_COMMON
 	help
 	  Map shape (map_ops) backed by a directory of hash buckets, each bucket
 	  a packed pair-list blob. Lookups are O(load factor). The geometry —
@@ -129,6 +183,7 @@ config BLOB_CONTAINER_KVHASH_VAL_INLINE_MAX
 
 config BLOB_CONTAINER_KVHASH_TEST_HOOKS
 	bool "Test hooks (fingerprint collisions, power cuts)"
+	select BLOB_CONTAINERS_TEST_HOOKS
 	help
 	  Exposes kvhash_test_fp_mask, so a test can force key fingerprints
 	  to collide, and kvhash_test_cut_after, so it can cut power between

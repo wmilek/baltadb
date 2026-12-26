@@ -113,9 +113,11 @@ population can see what it got.
 
 ## 2. Concurrency
 
-Single-threaded, per the blob_db v1 contract. Two file-scope scratch buffers are
-reused across calls — one holds the directory, the other the bucket being read
-or rewritten — so the caller must serialize. Two levels need no third buffer:
+Single-threaded, per the blob_db v1 contract. kvhash works in the two
+payload-sized buffers that all L2 containers share
+(`lib/containers/common/container_scratch.h`, `l2_containers.md` §5) — one
+holds the directory, the other the bucket being read or rewritten — so the
+caller must serialize. Two levels need no third buffer:
 the top directory is consumed to find the sub-directory's id and the same
 buffer then holds the sub-directory, because nothing in the top is needed
 afterwards. `destroy` is the exception and says why in §3.4. Note the
@@ -286,7 +288,7 @@ Two departures from "one read per directory plus one per non-empty bucket":
   `next` takes, through the same helper. A partial `blob_db_read` of the one
   8-byte slot would not be cheaper: blob_db stages an inline payload in full
   before any partial copy. Keeping the top whole would need a third
-  payload-sized static buffer.
+  payload-sized buffer in the shared scratch.
 
 ## 6. Open implementation items
 

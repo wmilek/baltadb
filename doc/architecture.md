@@ -22,7 +22,7 @@ Status: v2 · Top-level document; per-layer detail lives in `doc/layers/`
 | [`doc/impl/l0_backends.md`](impl/l0_backends.md) | **Implementation design** (non-normative): the two L0 providers — operation mapping, geometry overhead, measured costs |
 | [`doc/impl/l2_kvhash.md`](impl/l2_kvhash.md) | **Implementation design**: the `kvhash` hash map — on-flash layout, geometry, `destroy`, enumeration order, open items |
 | [`doc/impl/l2_logring.md`](impl/l2_logring.md) | **Implementation design**: the `logring` per-entry log — format, algorithms, crash model |
-| [`doc/impl/l2_seq.md`](impl/l2_seq.md) | **Implementation design** (draft, not implemented): the `seq` sparse indexed array — layout, costs, mutation order, crash analysis |
+| [`doc/impl/l2_seq.md`](impl/l2_seq.md) | **Implementation design** (implemented): the `seq` sparse indexed array — layout, costs, mutation order, crash analysis |
 | [`doc/tools/blob_db_export.md`](tools/blob_db_export.md) | Tools: the `blob_db` export/import line format and the host script that checks and extracts it |
 | `doc/proposals/` | **Change proposals** (non-normative until accepted): analysis + design for a change that spans a contract and its implementation |
 | `doc/reviews/*.md` | Dated reviews of this document set, with findings and their resolution |
@@ -60,8 +60,10 @@ power-loss classification. The `logring` bounded-log container
 (`lib/containers/logring`, `tests/lib/containers/logring`) is also implemented
 — a forward chain of per-entry i-nodes with pre-reserved links and a
 checkpointed waypoint, self-contained on L1 (its eviction intent is inline, so
-it needs no shared intent helper). The rest of the module tree — the
-`seq`, `kvlist` and `kvtree` containers, the shared intent helper, and
+it needs no shared intent helper). So is the `seq` sparse indexed array
+(`lib/containers/seq`, `tests/lib/containers/seq`) — one or two levels of id
+arrays, one commit per mutation and no intent blob. The rest of the module
+tree — the `kvlist` and `kvtree` containers, the shared intent helper, and
 `blobfs` — remains **scaffolded** (build-wired, Kconfig-gated `default n`) but
 not yet implemented.
 
@@ -189,7 +191,7 @@ their first `open`. No other initialization order exists.
 lib/
   blob_db/            L1  (exists — flash_area + UBI store backends)
   rootreg/            L1½ root registry, owner of id = 1  (exists)
-  containers/         L2  kvhash/ (exists) · seq/ kvlist/ kvtree/ intent/
+  containers/         L2  kvhash/ logring/ seq/ (exist) · kvlist/ kvtree/ intent/
   kvdb/  blobfs/      L3  kvdb (exists) · blobfs
 include/app/lib/      blob_db.h · rootreg.h · containers/{shape_map,shape_seq,…}.h
                       · kvdb.h · blobfs.h

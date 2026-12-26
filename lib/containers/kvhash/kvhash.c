@@ -54,9 +54,10 @@
  * reaches 0x8000. v2 maps stay readable and writable by this code but are
  * never spilled: their version byte still tells v2 firmware it may parse them.
  *
- * Concurrency. Single-threaded, per the blob_db v1 contract: two file-scope
- * scratch buffers are reused across calls, so the caller must serialize. Two
- * levels do not need a third buffer — the top directory is consumed to find
+ * Concurrency. Single-threaded, per the blob_db v1 contract: the two
+ * payload-sized buffers are the containers' shared scratch
+ * (container_scratch.h), so the caller must serialize. Two levels do not
+ * need a third buffer — the top directory is consumed to find
  * the sub-map root and then dir_buf is reused for the leaf.
  */
 
@@ -69,6 +70,9 @@
 
 #include <app/lib/blob_db.h>
 #include <app/lib/containers/kvhash.h>
+
+#include "container_part.h"
+#include "container_scratch.h"
 
 LOG_MODULE_REGISTER(kvhash, CONFIG_BLOB_CONTAINER_KVHASH_LOG_LEVEL);
 
@@ -112,47 +116,10 @@ uint32_t kvhash_test_fp_mask = 0xffffffffu;
 #define FP_MASK 0xffffffffu
 #endif
 
-/*
- * Every flash write kvhash makes goes through these two, so a test can cut
- * power between any two of them (kvhash_test_cut_after). blob_db makes each
- * write atomic, so "between writes" is every state a power cut can leave.
- */
-#if defined(CONFIG_BLOB_CONTAINER_KVHASH_TEST_HOOKS)
-int kvhash_test_cut_after = -1;
-bool kvhash_test_cut_fired;
-
-static int power_cut(void)
-{
-	if (kvhash_test_cut_after < 0) {
-		return 0;
-	}
-	if (kvhash_test_cut_after == 0) {
-		kvhash_test_cut_fired = true;
-		return -EINTR; /* power is off: this and every later write */
-	}
-	kvhash_test_cut_after--;
-	return 0;
-}
-#else
-static inline int power_cut(void)
-{
-	return 0;
-}
-#endif
-
-static int kv_update(uint64_t id, const void *payload, size_t len)
-{
-	int rc = power_cut();
-
-	return rc != 0 ? rc : blob_db_update(id, payload, len);
-}
-
-static int kv_delete(uint64_t id)
-{
-	int rc = power_cut();
-
-	return rc != 0 ? rc : blob_db_delete(id);
-}
+/* Every flash write goes through these (container_part.h), so a test can
+ * cut power between any two of them. */
+#define kv_update cpart_update
+#define kv_delete cpart_delete
 
 void kvhash_set_inline_max(size_t key_max, size_t val_max)
 {
@@ -160,52 +127,13 @@ void kvhash_set_inline_max(size_t key_max, size_t val_max)
 	val_inline_max = MIN(val_max, (size_t)ENT_LEN_MASK);
 }
 
-/* Reused across calls (single-threaded contract). One holds the directory
- * currently being walked, the other the packed bucket being read/rewritten.
- * Word-aligned like blob_db's own buffers (see g_bbuf in blob_db.c). */
-static uint8_t __aligned(4) dir_buf[MAX_PAYLOAD];
-static uint8_t __aligned(4) bkt_buf[MAX_PAYLOAD];
+/* The L2 containers' shared scratch (container_scratch.h): valid only within
+ * one call. One holds the directory currently being walked, the other the
+ * packed bucket being read/rewritten. */
+#define dir_buf (container_scratch.a)
+#define bkt_buf (container_scratch.b)
 
-/* Host-order packed accessors — the store is read back on the same CPU that
- * wrote it, matching blob_db's own convention. */
-static inline uint16_t get_u16(const uint8_t *p)
-{
-	uint16_t v;
-
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline void put_u16(uint8_t *p, uint16_t v)
-{
-	memcpy(p, &v, sizeof(v));
-}
-
-static inline uint32_t get_u32(const uint8_t *p)
-{
-	uint32_t v;
-
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline void put_u32(uint8_t *p, uint32_t v)
-{
-	memcpy(p, &v, sizeof(v));
-}
-
-static inline uint64_t get_u64(const uint8_t *p)
-{
-	uint64_t v;
-
-	memcpy(&v, p, sizeof(v));
-	return v;
-}
-
-static inline void put_u64(uint8_t *p, uint64_t v)
-{
-	memcpy(p, &v, sizeof(v));
-}
+/* get_u16 .. put_u64: host-order packed accessors, from container_part.h. */
 
 /*
  * One hash, two indices, taken from disjoint halves.
@@ -598,9 +526,9 @@ static void release_part(uint64_t id)
 		return;
 	}
 
-	int rc = kv_delete(id);
+	int rc = cpart_release(id);
 
-	if (rc != 0 && rc != -ENOENT) {
+	if (rc != 0) {
 		LOG_WRN("spilled blob %llu not released: %d", (unsigned long long)id, rc);
 	}
 }
@@ -1567,9 +1495,9 @@ static int release_bucket(uint64_t owner, uint16_t i, uint64_t bid)
 				continue;
 			}
 
-			int drc = kv_delete(ids[j]);
+			int drc = cpart_release(ids[j]);
 
-			if (drc != 0 && drc != -ENOENT && first_err == 0) {
+			if (drc != 0 && first_err == 0) {
 				first_err = drc;
 			}
 		}
@@ -1578,8 +1506,8 @@ static int release_bucket(uint64_t owner, uint16_t i, uint64_t bid)
 		return first_err; /* keep the bucket: it still names the rest */
 	}
 
-	rc = kv_delete(bid);
-	if (rc != 0 && rc != -ENOENT) {
+	rc = cpart_release(bid);
+	if (rc != 0) {
 		LOG_WRN("root=%llu: bucket %u (id %llu) not released: %d",
 			(unsigned long long)owner, i, (unsigned long long)bid, rc);
 		return rc;
@@ -1699,9 +1627,9 @@ static int kvhash_destroy(uint64_t root)
 				continue;   /* leave the sub-map naming its rest */
 			}
 
-			int drc = kv_delete(sub);
+			int drc = cpart_release(sub);
 
-			if (drc != 0 && drc != -ENOENT && first_err == 0) {
+			if (drc != 0 && first_err == 0) {
 				first_err = drc;
 			}
 		}

@@ -29,8 +29,8 @@ extern "C" {
  * @ref seq_ops.del, @ref seq_ops.truncate and @ref seq_ops.destroy release
  * what they replace.
  *
- * What it is for: values addressed by a dense integer, each large enough or
- * changed often enough to deserve its own blob — numbered slot tables
+ * What it is for: values addressed by a dense integer, each replaced on its
+ * own — numbered slot tables
  * (users, keys, templates, presets, schedule entries), arrays of other
  * containers' roots (store the 8-byte root id as the element), and record
  * streams read back by position that must not drop data.
@@ -42,7 +42,7 @@ extern "C" {
  * Single-threaded, like everything below it (blob_db v1): the caller
  * serializes all calls. See doc/layers/l2_containers.md §3 and §4.1.
  *
- * SKELETON — the contract is specified; no provider is implemented yet.
+ * Provider: seq_array_ops (include/app/lib/containers/seq.h).
  */
 
 /**
