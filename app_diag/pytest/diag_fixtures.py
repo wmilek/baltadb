@@ -147,16 +147,38 @@ def cbor(v) -> bytes:
     raise TypeError(v)
 
 
+def cbor_indef(v) -> bytes:
+    """As cbor(), but maps of indefinite length: what zcbor writes without
+    CONFIG_ZCBOR_CANONICAL."""
+    if isinstance(v, dict):
+        return b'\xbf' + b''.join(cbor(k) + cbor_indef(x)
+                                  for k, x in v.items()) + b'\xff'
+    return cbor(v)
+
+
+def superblock(version: int, tables: dict[int, tuple[int, int, int]],
+               extra: dict | None = None, enc=cbor) -> bytes:
+    """An application superblock, doc/application_model.md section 2.1.
+    tables: table_id -> (root, class, schema); extra: the application's own
+    keys, 3 and up."""
+    return enc({1: version,
+                2: {t: {1: root, 2: cls, 3: schema}
+                    for t, (root, cls, schema) in tables.items()},
+                **(extra or {})})
+
+
 def objects() -> dict[int, bytes]:
     person = cbor({1: 1, 2: 'Ada', 3: 'R&D', 4: 'Eng', 5: 0, 6: 0, 7: 1234,
                    8: 3, 9: [b'\x01\x02\x03\x04']})
     return {
-        # The registry: four roots this tool knows by key, one it does not,
-        # and one that names no object.
+        # The registry: three roots this tool knows by key, two it does not,
+        # an application with the recommended superblock, and an entry that
+        # names no object.
         1: rreg([(fourcc('KVDB') << 32 | fnv1a32('cfg'), 10),
                  (fourcc('BFS1') << 32, 20),
                  (fourcc('PADB') << 32, 30),
                  (fourcc('LOGR') << 32 | 1, 40),
+                 (fourcc('APPX') << 32 | 1, 80),
                  (fourcc('XXXX') << 32 | 7, 99)]),
 
         # kvdb "cfg": a v3 kvhash, two buckets, one entry spilled both ways.
@@ -181,7 +203,7 @@ def objects() -> dict[int, bytes]:
         30: cbor({1: 2, 2: {1: {1: 31, 2: 0, 3: 1}, 2: {1: 32, 2: 0, 3: 1}},
                   3: 5, 4: 1, 5: 9}),
         31: kvhash_dir(3, 2, [33, 34]),
-        32: kvhash_dir(3, 1, [0]),
+        32: kvhash_dir(3, 1, [0, 0]),
         33: kvhash_dir(3, 1, [35, 0]),
         34: kvhash_dir(3, 1, [0, 0]),
         35: kv_entry(b'p00000001', person),
@@ -191,6 +213,25 @@ def objects() -> dict[int, bytes]:
                             live=11),
         41: clog_entry(42, b'first'),
         42: clog_entry(43, b'second'),
+
+        # An application this tool has never heard of: a map with one entry
+        # spilled both ways, a log caught between the root write of an
+        # eviction and its deletes (79 is what it had yet to delete), and an
+        # empty map.
+        80: superblock(7, {1: (81, 0, 1), 5: (86, 1, 2), 9: (90, 2, 1)},
+                       {3: 'cfg', 4: [1, 2]}),
+        81: kvhash_dir(3, 1, [82, 0, 83]),
+        82: kv_entry(b'k1', b'v1') +
+            kv_entry(('spill', 300, 84, 0x5a5a5a5a), ('spill', 400, 85)),
+        83: kv_entry(b'k2', b'v2'),
+        84: b'\xcc' * 40,
+        85: b'\xbb' * 40,
+        79: clog_entry(87, b'evicted'),
+        86: clog_chain_root(0x1234, head=87, waypoint=88, count=2, live=6,
+                            evict=(79, 87)),
+        87: clog_entry(88, b'one'),
+        88: clog_entry(89, b'two'),
+        90: kvhash_dir(3, 1, [0, 0]),
 
         # Past formats.
         50: clog_ring([(1, b'abc'), (2, b'defg')], next_seq=3),

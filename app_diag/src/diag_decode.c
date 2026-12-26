@@ -126,6 +126,18 @@
 #define PADB_TABLES_MAX 8
 #define PADB_V1_ROOTS_MAX 16
 
+/*
+ * Any application's superblock, doc/application_model.md §2.1, CBOR:
+ *     {1: version, 2: {table_id: {1: root, 2: class, 3: schema}, ...}, ...}
+ * persondb's v2 is one; it keeps its own type here because this file can
+ * name its other fields and its tables.
+ */
+#define SB_VERSION    1u
+#define SB_TABLES     2u
+#define SB_T_ROOT     1u
+#define SB_T_CLASS    2u
+#define SB_T_SCHEMA   3u
+
 /* Registry FourCCs this tool can name. */
 #define FOURCC_KVDB  KVDB_MAGIC
 #define FOURCC_BFS1  BFS_MAGIC
@@ -150,6 +162,8 @@ static const struct diag_type_info types[DIAG_T_COUNT] = {
 	[DIAG_T_PADB_SB] = { "persondb", "app_cbor_persondb superblock (CBOR)",
 			     { "v1 shards (2026-08)",
 			       "v2 tables (2026-10)" } },
+	[DIAG_T_APP_SB] = { "superblk", "application superblock: version, "
+			    "table directory (CBOR)", { "" } },
 	[DIAG_T_KVHASH_DIR] = { "kvhash", "kvhash directory: map root or "
 				"sub-map",
 				{ "v1 (2026-07)", "v2 (2026-08)",
@@ -476,13 +490,106 @@ static const char *padb_table_name(uint64_t id)
 	return id == 1 ? "people" : id == 2 ? "credentials" : "table";
 }
 
-static const char *padb_class_name(uint64_t cls)
+const char *diag_sb_class_name(uint64_t cls)
 {
 	static const char *const names[] = { "required", "preserve",
 					     "derived" };
 
 	return cls < ARRAY_SIZE(names) ? names[cls] : "?";
 }
+
+/* One `table_id -> {root, class, schema}` pair of a directory. */
+static bool sb_table_decode(struct diag_cbor *c, struct diag_sb_table *t)
+{
+	struct diag_cbor_pairs m;
+	unsigned int seen = 0;
+
+	*t = (struct diag_sb_table){ 0 };
+	diag_cbor_uint(c, &t->id);
+	diag_cbor_pairs_begin(c, &m);
+	while (diag_cbor_pairs_next(c, &m)) {
+		uint64_t f = 0, v;
+
+		if (diag_cbor_peek(c) != 0) {
+			diag_cbor_skip(c);
+			diag_cbor_skip(c);
+			continue;
+		}
+		diag_cbor_uint(c, &f);
+		if (f < SB_T_ROOT || f > SB_T_SCHEMA) {
+			diag_cbor_skip(c);
+			continue;
+		}
+		if (!diag_cbor_uint(c, &v) || (seen & BIT(f))) {
+			return false;
+		}
+		seen |= BIT(f);
+		if (f == SB_T_ROOT) {
+			t->root = v;
+		} else if (f == SB_T_CLASS) {
+			t->cls = v;
+		} else {
+			t->schema = v;
+		}
+	}
+	return !c->err &&
+	       seen == (BIT(SB_T_ROOT) | BIT(SB_T_CLASS) | BIT(SB_T_SCHEMA));
+}
+
+int diag_sb_decode(const uint8_t *buf, size_t size, struct diag_sb *sb)
+{
+	struct diag_cbor c = { .p = buf, .end = buf + size };
+	struct diag_cbor_pairs m, dir;
+	unsigned int seen = 0;
+
+	sb->version = 0;
+	sb->n_tables = 0;
+	sb->more = false;
+	diag_cbor_pairs_begin(&c, &m);
+	while (diag_cbor_pairs_next(&c, &m)) {
+		uint64_t key = 0;
+
+		if (diag_cbor_peek(&c) != 0) {
+			diag_cbor_skip(&c);
+			diag_cbor_skip(&c);
+			continue;
+		}
+		diag_cbor_uint(&c, &key);
+		if (key != SB_VERSION && key != SB_TABLES) {
+			diag_cbor_skip(&c);
+			continue;
+		}
+		if (seen & BIT(key)) {
+			return -EILSEQ;
+		}
+		seen |= BIT(key);
+		if (key == SB_VERSION) {
+			diag_cbor_uint(&c, &sb->version);
+			continue;
+		}
+		diag_cbor_pairs_begin(&c, &dir);
+		while (diag_cbor_pairs_next(&c, &dir)) {
+			struct diag_sb_table t;
+
+			if (!sb_table_decode(&c, &t)) {
+				return -EILSEQ;
+			}
+			if (sb->n_tables == ARRAY_SIZE(sb->t)) {
+				sb->more = true;
+			} else {
+				sb->t[sb->n_tables++] = t;
+			}
+		}
+	}
+	if (c.err || c.p != c.end || seen != (BIT(SB_VERSION) | BIT(SB_TABLES))) {
+		return -EILSEQ;
+	}
+	return 0;
+}
+
+/* The superblock being recognised, summarised or decoded: too big for the
+ * stack, and the shell thread is the only user. */
+static struct diag_sb g_sb;
 
 static const char *kvdb_backend_name(uint8_t b)
 {
@@ -635,6 +742,10 @@ static bool classify_shape(uint64_t id, const uint8_t *buf, size_t size,
 	size_t len;
 
 	c->shape = true;
+	if (diag_sb_decode(buf, size, &g_sb) == 0) {
+		c->type = DIAG_T_APP_SB;
+		return true;
+	}
 	if (size >= CLOG_ENTRY_HDR &&
 	    size == CLOG_ENTRY_HDR + le16(buf + 8) && le64(buf) > id) {
 		c->type = DIAG_T_CLOG_ENTRY;
@@ -682,6 +793,7 @@ static size_t min_len(enum diag_type t)
 	case DIAG_T_CLOG_ROOT:   return CLOG_RING_HDR;
 	case DIAG_T_CLOG_ENTRY:  return CLOG_ENTRY_HDR;
 	case DIAG_T_PADB_SB:
+	case DIAG_T_APP_SB:
 	case DIAG_T_CBOR:        return 1;
 	default:                 return 0;
 	}
@@ -713,6 +825,21 @@ int diag_force(uint64_t id, enum diag_type t, const uint8_t *buf, size_t n,
 	out->suspect = true;
 	out->note = "decoded as asked, not as recognised";
 	return 0;
+}
+
+enum diag_container diag_container(const struct diag_class *c)
+{
+	if (c->suspect) {
+		return DIAG_C_NONE;
+	}
+	/* kvhash reads v2 and later, logring the chain only. */
+	if (c->type == DIAG_T_KVHASH_DIR && c->variant != KVH_V1) {
+		return DIAG_C_KVHASH;
+	}
+	if (c->type == DIAG_T_CLOG_ROOT && c->variant == CLOG_CHAIN) {
+		return DIAG_C_LOGRING;
+	}
+	return DIAG_C_NONE;
 }
 
 /* ---- registry -------------------------------------------------------- */
@@ -760,19 +887,23 @@ static void rreg_key_text(uint64_t key, char *out, size_t sz)
 
 /* ---- references ------------------------------------------------------ */
 
+/* Counts every reference, and keeps the first @p max. */
 static int add_ref(struct diag_ref *out, int max, int k, uint64_t id,
 		   const char *label)
 {
-	if (id != 0 && k < max) {
-		out[k] = (struct diag_ref){ .id = id, .label = label };
-		k++;
+	if (id == 0) {
+		return k;
 	}
-	return k;
+	if (k < max) {
+		out[k] = (struct diag_ref){ .id = id, .label = label };
+	}
+	return k + 1;
 }
 
 int diag_refs(const struct diag_class *c, const uint8_t *buf, size_t n,
-	      struct diag_ref *out, int max)
+	      struct diag_ref *out, int max, bool *more)
 {
+	bool unread = false;
 	int k = 0;
 
 	switch (c->type) {
@@ -804,8 +935,18 @@ int diag_refs(const struct diag_class *c, const uint8_t *buf, size_t n,
 			k = add_ref(out, max, k, sb.roots[i], "people");
 		}
 		k = add_ref(out, max, k, sb.cred_root, "credentials");
+		unread = sb.more;
 		break;
 	}
+	case DIAG_T_APP_SB:
+		if (diag_sb_decode(buf, n, &g_sb) != 0) {
+			break;
+		}
+		for (int i = 0; i < g_sb.n_tables; i++) {
+			k = add_ref(out, max, k, g_sb.t[i].root, "table");
+		}
+		unread = g_sb.more;
+		break;
 	case DIAG_T_CLOG_ROOT:
 		if (c->variant == CLOG_CHAIN && n >= CLOG_ROOT_LEN) {
 			k = add_ref(out, max, k, le64(buf + 32), "head");
@@ -820,7 +961,10 @@ int diag_refs(const struct diag_class *c, const uint8_t *buf, size_t n,
 	default:
 		break;
 	}
-	return k;
+	if (more) {
+		*more = unread || k > max;
+	}
+	return MIN(k, max);
 }
 
 /* ---- one-line summary ------------------------------------------------ */
@@ -871,6 +1015,13 @@ static void summary_fields(char *f, size_t sz, const struct diag_class *c,
 		}
 		break;
 	}
+	case DIAG_T_APP_SB:
+		if (n == size && diag_sb_decode(buf, n, &g_sb) == 0) {
+			snprintk(f, sz, "version=%llu tables=%u%s",
+				 (unsigned long long)g_sb.version,
+				 g_sb.n_tables, g_sb.more ? "+" : "");
+		}
+		break;
 	case DIAG_T_KVHASH_DIR: {
 		const uint16_t nb = le16(buf + 4);
 		const unsigned int depth = (c->variant == KVH_V1) ? 1 : buf[7];
@@ -1052,12 +1203,41 @@ static void decode_padb(const struct shell *sh, const uint8_t *buf, size_t n)
 				    (unsigned long long)sb.t[i].id,
 				    padb_table_name(sb.t[i].id),
 				    (unsigned long long)sb.t[i].root,
-				    padb_class_name(sb.t[i].cls),
+				    diag_sb_class_name(sb.t[i].cls),
 				    (unsigned long long)sb.t[i].schema);
 		}
 	}
 	if (rc == 0 && sb.more) {
 		shell_print(sh, "  (more entries than shown)");
+	}
+	if (diag_cbor_format(buf, n, text, sizeof(text)) > 0) {
+		shell_print(sh, "  cbor %s", text);
+	}
+}
+
+static void decode_app_sb(const struct shell *sh, const uint8_t *buf, size_t n)
+{
+	char text[160];
+	int rc = diag_sb_decode(buf, n, &g_sb);
+
+	if (rc != 0) {
+		shell_print(sh, "  does not decode as a superblock: %d", rc);
+	} else {
+		shell_print(sh, "  version %llu, %u tables",
+			    (unsigned long long)g_sb.version, g_sb.n_tables);
+	}
+	for (int i = 0; rc == 0 && i < g_sb.n_tables; i++) {
+		const struct diag_sb_table *t = &g_sb.t[i];
+
+		shell_print(sh, "  table %-6llu -> %-6llu class %s, schema %llu",
+			    (unsigned long long)t->id,
+			    (unsigned long long)t->root,
+			    diag_sb_class_name(t->cls),
+			    (unsigned long long)t->schema);
+	}
+	if (rc == 0 && g_sb.more) {
+		shell_print(sh, "  (more tables than "
+			    "CONFIG_APP_DIAG_TABLES_MAX)");
 	}
 	if (diag_cbor_format(buf, n, text, sizeof(text)) > 0) {
 		shell_print(sh, "  cbor %s", text);
@@ -1213,6 +1393,9 @@ void diag_decode(const struct shell *sh, uint64_t id,
 		break;
 	case DIAG_T_PADB_SB:
 		decode_padb(sh, buf, n);
+		break;
+	case DIAG_T_APP_SB:
+		decode_app_sb(sh, buf, n);
 		break;
 	case DIAG_T_KVHASH_DIR:
 		if (n >= KVH_HDR) {

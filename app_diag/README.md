@@ -9,7 +9,8 @@ a partition image. The plan it is the first step of is
 ## What it contains
 
 The groups the libraries and Zephyr provide, plus one of the app's own,
-`diag`, which names and decodes the structures in the store.
+`diag`, which names and decodes the structures in the store, and lists and
+deletes the applications installed in it.
 
 | Group | Source | Needs a mount | Writes |
 |---|---|---|---|
@@ -24,6 +25,8 @@ The groups the libraries and Zephyr provide, plus one of the app's own,
 | `kernel …`, `device list` | Zephyr kernel and device shells | no | no |
 | `kernel reboot cold` · `warm` | Zephyr kernel shell (`CONFIG_REBOOT`) | no | no; the store sees a power cut between operations |
 | `diag scan [-a]` · `roots` · `show <id> [type]` · `formats` | `app_diag/src/diag_*.c` (`CONFIG_APP_DIAG_STRUCT`) | yes (`formats`: no) | no |
+| `diag app list` · `show <app>` | `app_diag/src/diag_apps.c` (`CONFIG_APP_DIAG_STRUCT`) | yes | no |
+| `diag app delete <app> [yes]` | same (`CONFIG_APP_DIAG_APP_DELETE`) | yes | with `yes`: deletes the application |
 
 ## No automatic mount
 
@@ -178,6 +181,7 @@ prints them:
 | `diag show <id>` | one object decoded in full, every id it references included |
 | `diag show <id> <type>` | decoded as `<type>`, whatever it looks like: a bucket or a log entry carries no magic |
 | `diag formats` | the types and the variants this build knows |
+| `diag app` … | the installed applications: [below](#applications-diag-app) |
 
 ```
 kvdb:~$ diag roots
@@ -204,6 +208,7 @@ is named and decoded too:
 | `kvdb` | `KVDB`, 32 bytes | v1 |
 | `blobfs` | `BFS1` | v1 bare (16 B, 2026-08) · v1 with rename intent (2026-09) · v2 directories (2026-10); packed since 2026-11, padded to the writer's u64 alignment (4 or 8) before |
 | `persondb` | CBOR map, key 1 = version | v1 people shards (2026-08) · v2 table directory (2026-10) |
+| `superblk` | CBOR map with a version and a table directory ([layout](../doc/application_model.md#21-the-table-directory)) | any application's |
 | `kvhash` | `KVHA`, or `KVHD` mid-destroy | v1 one level (2026-07) · v2 depth (2026-08) · v3 spill (2026-10) |
 | `logring` | `CLOG` | ring v1, the whole log inline (2026-07) · chain v1 root (2026-10) |
 | `kvbucket` | layout only | kvhash bucket, inline or spilled entries; blobfs dirents and CBOR values shown as such |
@@ -222,7 +227,7 @@ format, add the new variant there and keep the old one.
 `pytest/diag_fixtures.py` builds an object of each, which
 `app.diag.structs` imports and checks.
 
-The commands only read: `blob_db_size()`, `blob_db_read()` and the inspect
+These commands only read: `blob_db_size()`, `blob_db_read()` and the inspect
 API. An object is read into one buffer of `CONFIG_APP_DIAG_BUF_SIZE` bytes
 (default: one payload), and a larger one is judged by its first bytes.
 
@@ -231,6 +236,80 @@ object, as `unbound`. That is normal for a structure created lazily, or one a
 crash interrupted before its first bind. Telling a leaked object from a live
 one needs the whole reference graph, which is step 4 of the
 [tools plan](../doc/proposals/2026-11-02-kvdb-tools.md).
+
+## Applications (`diag app`)
+
+An application that follows
+[`doc/application_model.md`](../doc/application_model.md) registers one
+object, its superblock, which lists the containers it owns. `diag app` works
+on every application whose superblock has the
+[recommended layout](../doc/application_model.md#21-the-table-directory),
+including ones this tool has never heard of:
+
+| Command | What it does |
+|---|---|
+| `diag app list` | the applications: registry key, superblock id, version, number of containers; then the registry entries that are something else |
+| `diag app show <app>` | the L2 containers of one application: table id, class, schema, and what is at each root |
+| `diag app delete <app>` | checks that the application can be deleted, and writes nothing |
+| `diag app delete <app> yes` | destroys its containers, then deletes the superblock and the registry entry |
+
+`<app>` is the registry key: `PADB` (instance 0), `PADB/1`, the form the
+listing prints (`'PADB'/0x00000000`), or the whole 64-bit key as a number.
+
+```
+kvdb:~$ diag app list
+application                  superblock version containers
+'PADB'/0x00000000 persondb   30         2       2
+'APPX'/0x00000001            80         7       3
+
+registered, but not by the recommended superblock:
+'BFS1'/0x00000000 blobfs     20     blobfs   v2 dirs (2026-10)       66  dir_root=21
+kvdb:~$ diag app show APPX/1
+'APPX'/0x00000001: superblock 80, version 7, 3 containers
+table   class     schema  id     type     variant                len  fields
+1       required  1       81     kvhash   v3 spill (2026-10)      32  n=3 depth=1 bound=2
+5       preserve  2       86     logring  chain v1 (2026-10)      56  epoch=00001234 count=2 head=87
+9       derived   1       90     kvhash   v3 spill (2026-10)      24  n=2 depth=1 bound=0
+kvdb:~$ diag app delete APPX/1 yes
+...
+table 1: container 81 destroyed
+table 5: container 86 destroyed
+table 9: container 90 destroyed
+deleted 'APPX'/0x00000001
+```
+
+**What it refuses.** The whole application is checked before anything is
+released, and one container that cannot go keeps all of them:
+
+- the registry entry is not a recommended superblock: a `kvdb` instance,
+  blobfs, a container registered on its own, a persondb v1 store;
+- a table names something other than a kvhash map or a logring chain, or a
+  format today's libraries do not read (a kvhash v1 map, an inline logring);
+- a container, or the superblock itself, is also reached from another registry
+  entry, or is listed twice;
+- the store references more than this build tracks, in any application:
+  `CONFIG_APP_DIAG_TABLES_MAX` containers in one (default 32),
+  `CONFIG_APP_DIAG_HINTS_MAX` references in all (default 64). It could not
+  tell whether a container is shared.
+
+The formats this tool carries only pick the library. The library then has to
+accept the root, and its own `destroy` does the releasing.
+
+**Power cuts.** The containers go first, then the superblock, then the registry
+entry. A delete that was cut short is finished by running it again, and
+`diag app show` tells what is left. An entry whose object is not bound is what
+the last step would leave; `delete` removes it, and there is nothing else to
+lose. The exception is a logring: `logring_destroy()` deletes its root before
+its entries, so a cut in between leaves entries that nothing names any more.
+
+**What it cannot see.** The directory is taken at its word. A container whose
+root id is kept only as a value inside another container, or elsewhere in the
+superblock, is not found and its objects stay in the store.
+
+`delete` is the only `diag` command that writes. It costs about 12 KB of flash
+on the nRF5340, and in RAM two payloads for kvhash and, above 8 KB payloads, a
+bigger shell stack. `-DCONFIG_APP_DIAG_APP_DELETE=n` builds a read-only `diag`
+without the container libraries.
 
 ## On the device (nRF5340-DK)
 
@@ -258,7 +337,8 @@ way round. The SoC's internal `storage_partition` is removed so that
 `BLOB_DB_MAX_PAYLOAD_LEN` defaults to 256, but firmware storing larger
 records formats with a larger cap; match it, for example
 `-DCONFIG_BLOB_DB_MAX_PAYLOAD_LEN=16384`, before mounting that firmware's
-store.
+store. At that size the build fills about 94 % of the RAM; 75 % with
+`-DCONFIG_APP_DIAG_APP_DELETE=n`.
 
 ## Tests
 
@@ -281,3 +361,11 @@ store.
 - `app.diag.structs`: `pytest/test_structs.py` imports an object in each
   format `diag` knows, current and past (`pytest/diag_fixtures.py`), and
   checks `scan`, `scan -a`, `roots` and `show`.
+- `app.diag.structs.readonly`: the same without `diag app delete`.
+- `app.diag.apps`: `pytest/test_apps.py` lists, shows and deletes applications,
+  one of them left half-deleted by a power cut, and tries each refusal. The
+  whole store is exported before and after: a delete removes the objects the
+  application owns and changes no other.
+- `app.diag.apps.limit_tables`, `app.diag.apps.limit_refs`:
+  `pytest/test_apps_limits.py` in builds that track less than the store
+  holds; they must say so and delete nothing.

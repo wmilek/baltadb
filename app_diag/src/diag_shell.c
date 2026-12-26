@@ -8,9 +8,11 @@
  *   diag roots              the root registry, each root, what it points at
  *   diag show <id> [type]   one object decoded in full
  *   diag formats            the formats and past variants this build knows
+ *   diag app ...            the applications in the store: diag_apps.c
  *
- * Read-only: only blob_db_size(), blob_db_read() and the inspect API are
- * called. The formats are in diag_decode.c; nothing here calls a container.
+ * This file is read-only: only blob_db_size(), blob_db_read() and the inspect
+ * API are called. The formats are in diag_decode.c; nothing here calls a
+ * container.
  */
 
 #include <errno.h>
@@ -28,27 +30,17 @@
 
 /* Ids gathered from a bucket per pass of its sector, as export does. */
 #define SCAN_IDS  32
-/* References followed per root by `roots` and the scan's labels. */
-#define REFS_MAX  8
+/* References followed per root by `roots` and the scan's labels: every table
+ * of a superblock, or the few fields of any other head. */
+#define REFS_MAX  MAX(8, CONFIG_APP_DIAG_TABLES_MAX)
 
-/* One object at a time: the shell thread is the only user. */
-static uint8_t __aligned(4) g_buf[CONFIG_APP_DIAG_BUF_SIZE];
+uint8_t __aligned(4) diag_buf[CONFIG_APP_DIAG_BUF_SIZE];
 
-/* What points at an id, from the registry down one level: the labels the
- * scan prints, and the roots it checks are bound. */
-struct hint {
-	uint64_t id;
-	uint64_t key;       /* registry key, for a root                    */
-	uint64_t parent;    /* the root it hangs off; 0 for a root          */
-	const char *label;  /* field in the parent                          */
-	bool seen;
-};
+/* The labels the scan prints, the roots it checks are bound, and the
+ * applications `diag app` finds. */
+struct diag_hints diag_hints;
 
-static struct hint g_hint[CONFIG_APP_DIAG_HINTS_MAX];
-static int g_n_hint;
-static bool g_hint_full;
-
-static int parse_u64(const struct shell *sh, const char *s, uint64_t *out)
+int diag_parse_u64(const struct shell *sh, const char *s, uint64_t *out)
 {
 	char *end;
 
@@ -61,7 +53,7 @@ static int parse_u64(const struct shell *sh, const char *s, uint64_t *out)
 	return 0;
 }
 
-static int need_mount(const struct shell *sh, struct blob_db_inspect_info *in)
+int diag_need_mount(const struct shell *sh, struct blob_db_inspect_info *in)
 {
 	int rc = blob_db_inspect_info_get(in);
 
@@ -73,21 +65,20 @@ static int need_mount(const struct shell *sh, struct blob_db_inspect_info *in)
 	return rc;
 }
 
-/* Read an object, or its first sizeof(g_buf) bytes, into g_buf. */
-static int read_obj(uint64_t id, size_t *size, size_t *n)
+int diag_read_obj(uint64_t id, size_t *size, size_t *n)
 {
 	int rc = blob_db_size(id, size);
 
 	if (rc < 0) {
 		return rc;
 	}
-	const size_t want = MIN(*size, sizeof(g_buf));
+	const size_t want = MIN(*size, sizeof(diag_buf));
 	size_t off = 0;
 
 	while (off < want) {
 		size_t got;
 
-		rc = blob_db_read(id, off, g_buf + off, want - off, &got);
+		rc = blob_db_read(id, off, diag_buf + off, want - off, &got);
 		if (rc < 0) {
 			return rc;
 		}
@@ -105,11 +96,11 @@ static int read_obj(uint64_t id, size_t *size, size_t *n)
 static void hint_add(uint64_t id, uint64_t key, uint64_t parent,
 		     const char *label)
 {
-	if (g_n_hint == ARRAY_SIZE(g_hint)) {
-		g_hint_full = true;
+	if (diag_hints.n == ARRAY_SIZE(diag_hints.h)) {
+		diag_hints.more = true;
 		return;
 	}
-	g_hint[g_n_hint++] = (struct hint){
+	diag_hints.h[diag_hints.n++] = (struct diag_hint){
 		.id = id, .key = key, .parent = parent, .label = label,
 	};
 }
@@ -120,71 +111,85 @@ static void hint_root(uint64_t key, uint64_t root, void *user)
 	hint_add(root, key, 0, NULL);
 }
 
-/* The registry's roots, then what each root points at. Leaves g_buf
- * holding the last root read. */
-static void hints_load(void)
+int diag_hints_load(void)
 {
 	size_t size, n;
 
-	g_n_hint = 0;
-	g_hint_full = false;
-	if (read_obj(BLOB_DB_ROOT_ID, &size, &n) < 0 ||
-	    diag_rreg_foreach(g_buf, n, hint_root, NULL) < 0) {
-		return;
+	diag_hints.n = 0;
+	diag_hints.more = false;
+
+	int rc = diag_read_obj(BLOB_DB_ROOT_ID, &size, &n);
+
+	if (rc < 0) {
+		return rc;
 	}
-	const int n_roots = g_n_hint;
+	rc = diag_rreg_foreach(diag_buf, n, hint_root, NULL);
+	if (rc < 0) {
+		return rc;
+	}
+	/* A registry longer than the buffer: the rest of its roots are not
+	 * here. */
+	diag_hints.more = diag_hints.more || n < size;
+
+	const int n_roots = diag_hints.n;
 
 	for (int i = 0; i < n_roots; i++) {
+		const struct diag_hint root = diag_hints.h[i];
 		struct diag_class c;
 		struct diag_ref refs[REFS_MAX];
+		bool more;
 
-		if (read_obj(g_hint[i].id, &size, &n) < 0) {
+		if (diag_read_obj(root.id, &size, &n) < 0) {
 			continue;
 		}
-		diag_classify(g_hint[i].id, g_buf, n, size, &c);
-		const int k = diag_refs(&c, g_buf, n, refs, ARRAY_SIZE(refs));
+		diag_classify(root.id, diag_buf, n, size, &c);
+		const int k = diag_refs(&c, diag_buf, n, refs,
+					ARRAY_SIZE(refs), &more);
 
+		diag_hints.more = diag_hints.more || more;
 		for (int j = 0; j < k; j++) {
-			hint_add(refs[j].id, g_hint[i].key, g_hint[i].id,
-				 refs[j].label);
+			hint_add(refs[j].id, root.key, root.id, refs[j].label);
 		}
 	}
+	return 0;
 }
 
-static struct hint *hint_find(uint64_t id)
+static struct diag_hint *hint_find(uint64_t id)
 {
-	for (int i = 0; i < g_n_hint; i++) {
-		if (g_hint[i].id == id) {
-			return &g_hint[i];
+	for (int i = 0; i < diag_hints.n; i++) {
+		if (diag_hints.h[i].id == id) {
+			return &diag_hints.h[i];
 		}
 	}
 	return NULL;
 }
 
-static void key_text(uint64_t key, char *out, size_t sz)
+void diag_key_text(uint64_t key, char *out, size_t sz)
 {
 	const char *name = diag_rreg_key_name(key);
 	char cc[5];
 
 	for (int i = 0; i < 4; i++) {
-		const char ch = (char)(key >> (56 - 8 * i));
-
-		cc[i] = (ch >= 0x20 && ch < 0x7f) ? ch : '.';
+		cc[i] = (char)(key >> (56 - 8 * i));
+		if (cc[i] < 0x20 || cc[i] >= 0x7f) {
+			snprintk(out, sz, "0x%016llx", (unsigned long long)key);
+			return;
+		}
 	}
 	cc[4] = '\0';
 	snprintk(out, sz, "'%s'/0x%08x%s%s", cc, (uint32_t)key,
 		 name ? " " : "", name ? name : "");
 }
 
-static void hint_text(const struct hint *h, char *out, size_t sz)
+static void hint_text(const struct diag_hint *h, char *out, size_t sz)
 {
-	char key[40];
+	char key[DIAG_KEY_TEXT_MAX];
 
 	if (!h) {
 		out[0] = '\0';
 		return;
 	}
-	key_text(h->key, key, sizeof(key));
+	diag_key_text(h->key, key, sizeof(key));
 	if (h->parent) {
 		snprintk(out, sz, "  <- %llu.%s", (unsigned long long)h->parent,
 			 h->label);
@@ -235,7 +240,7 @@ static void scan_one(struct scan *s, uint64_t id)
 	struct diag_class c;
 	size_t size, n;
 	char suffix[64];
-	int rc = read_obj(id, &size, &n);
+	int rc = diag_read_obj(id, &size, &n);
 
 	if (rc < 0) {
 		shell_print(s->sh, "%-6llu unreadable: %d",
@@ -243,9 +248,9 @@ static void scan_one(struct scan *s, uint64_t id)
 		s->errors++;
 		return;
 	}
-	diag_classify(id, g_buf, n, size, &c);
+	diag_classify(id, diag_buf, n, size, &c);
 
-	struct hint *h = hint_find(id);
+	struct diag_hint *h = hint_find(id);
 
 	if (h) {
 		h->seen = true;
@@ -261,13 +266,14 @@ static void scan_one(struct scan *s, uint64_t id)
 	const bool head = !c.shape && c.type != DIAG_T_UNKNOWN &&
 			  c.type != DIAG_T_EMPTY;
 
-	if (s->all || head || h || c.suspect || c.type == DIAG_T_PADB_SB) {
+	if (s->all || head || h || c.suspect || c.type == DIAG_T_PADB_SB ||
+	    c.type == DIAG_T_APP_SB) {
 		if (s->printed++ == 0) {
 			shell_print(s->sh, "%-6s %-8s %-19s %6s  %s", "id",
 				    "type", "variant", "len", "fields");
 		}
 		hint_text(h, suffix, sizeof(suffix));
-		diag_summary(s->sh, "", id, &c, g_buf, n, size, suffix);
+		diag_summary(s->sh, "", id, &c, diag_buf, n, size, suffix);
 	}
 }
 
@@ -275,7 +281,7 @@ static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
 {
 	struct blob_db_inspect_info in;
 	static struct scan s;   /* the counters are too big for the stack */
-	int rc = need_mount(sh, &in);
+	int rc = diag_need_mount(sh, &in);
 
 	if (rc < 0) {
 		return rc;
@@ -287,7 +293,7 @@ static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
 	memset(&s, 0, sizeof(s));
 	s.sh = sh;
 	s.all = (argc == 2);
-	hints_load();
+	(void)diag_hints_load();
 
 	for (uint16_t bid = 0; bid < in.n_buckets; bid++) {
 		for (uint32_t pass = 0;; pass++) {
@@ -340,30 +346,30 @@ static int cmd_scan(const struct shell *sh, size_t argc, char **argv)
 	/* A registered root or a head's reference that names no object:
 	 * normal for a structure created lazily, or one a crash interrupted
 	 * before its first bind; a leak's opposite. */
-	for (int i = 0; i < g_n_hint; i++) {
+	for (int i = 0; i < diag_hints.n; i++) {
 		char text[64];
 
-		if (g_hint[i].seen) {
+		if (diag_hints.h[i].seen) {
 			continue;
 		}
-		hint_text(&g_hint[i], text, sizeof(text));
+		hint_text(&diag_hints.h[i], text, sizeof(text));
 		shell_print(sh, "unbound: %llu%s",
-			    (unsigned long long)g_hint[i].id, text);
+			    (unsigned long long)diag_hints.h[i].id, text);
 	}
-	if (g_hint_full) {
+	if (diag_hints.more) {
 		shell_print(sh, "(more references than "
-			    "CONFIG_APP_DIAG_HINTS_MAX; labels incomplete)");
+			    "CONFIG_APP_DIAG_HINTS_MAX or "
+			    "CONFIG_APP_DIAG_TABLES_MAX; labels incomplete)");
 	}
 	return 0;
 }
 
 /* ---- diag roots ------------------------------------------------------ */
 
-static void print_obj(const struct shell *sh, const char *prefix,
-		      uint64_t id, struct diag_class *c, size_t *size,
-		      size_t *n)
+void diag_print_obj(const struct shell *sh, const char *prefix, uint64_t id,
+		    struct diag_class *c, size_t *size, size_t *n)
 {
-	int rc = read_obj(id, size, n);
+	int rc = diag_read_obj(id, size, n);
 
 	if (rc == -ENOENT) {
 		shell_print(sh, "%s%-6llu (unbound)", prefix,
@@ -376,8 +382,8 @@ static void print_obj(const struct shell *sh, const char *prefix,
 		c->type = DIAG_T_COUNT;
 		return;
 	}
-	diag_classify(id, g_buf, *n, *size, c);
-	diag_summary(sh, prefix, id, c, g_buf, *n, *size, "");
+	diag_classify(id, diag_buf, *n, *size, c);
+	diag_summary(sh, prefix, id, c, diag_buf, *n, *size, "");
 }
 
 static int cmd_roots(const struct shell *sh, size_t argc, char **argv)
@@ -385,39 +391,40 @@ static int cmd_roots(const struct shell *sh, size_t argc, char **argv)
 	struct blob_db_inspect_info in;
 	struct diag_class c;
 	size_t size, n;
-	int rc = need_mount(sh, &in);
+	int rc = diag_need_mount(sh, &in);
 
 	ARG_UNUSED(argc);
 	ARG_UNUSED(argv);
 	if (rc < 0) {
 		return rc;
 	}
-	print_obj(sh, "", BLOB_DB_ROOT_ID, &c, &size, &n);
+	diag_print_obj(sh, "", BLOB_DB_ROOT_ID, &c, &size, &n);
 	if (c.type != DIAG_T_RREG) {
 		shell_print(sh, "id 1 holds no root registry");
 		return 0;
 	}
-	hints_load();
+	(void)diag_hints_load();
 
-	for (int i = 0; i < g_n_hint && g_hint[i].parent == 0; i++) {
+	for (int i = 0; i < diag_hints.n && diag_hints.h[i].parent == 0; i++) {
 		struct diag_ref refs[REFS_MAX];
-		char key[40];
+		char key[DIAG_KEY_TEXT_MAX];
 
-		key_text(g_hint[i].key, key, sizeof(key));
+		diag_key_text(diag_hints.h[i].key, key, sizeof(key));
 		shell_print(sh, "");
 		shell_print(sh, "%s", key);
-		print_obj(sh, "  ", g_hint[i].id, &c, &size, &n);
+		diag_print_obj(sh, "  ", diag_hints.h[i].id, &c, &size, &n);
 		if (c.type == DIAG_T_COUNT) {
 			continue;
 		}
-		const int k = diag_refs(&c, g_buf, n, refs, ARRAY_SIZE(refs));
+		const int k = diag_refs(&c, diag_buf, n, refs,
+					ARRAY_SIZE(refs), NULL);
 
 		for (int j = 0; j < k; j++) {
 			char prefix[32];
 
 			snprintk(prefix, sizeof(prefix), "    %-12s",
 				 refs[j].label);
-			print_obj(sh, prefix, refs[j].id, &c, &size, &n);
+			diag_print_obj(sh, prefix, refs[j].id, &c, &size, &n);
 		}
 	}
 	return 0;
@@ -432,19 +439,19 @@ static int cmd_show(const struct shell *sh, size_t argc, char **argv)
 	enum diag_type t;
 	uint64_t id;
 	size_t size, n;
-	int rc = need_mount(sh, &in);
+	int rc = diag_need_mount(sh, &in);
 
 	if (rc < 0) {
 		return rc;
 	}
-	if (parse_u64(sh, argv[1], &id) < 0) {
+	if (diag_parse_u64(sh, argv[1], &id) < 0) {
 		return -EINVAL;
 	}
 	if (argc > 2 && diag_type_by_name(argv[2], &t) < 0) {
 		shell_error(sh, "unknown type %s; see `diag formats`", argv[2]);
 		return -EINVAL;
 	}
-	rc = read_obj(id, &size, &n);
+	rc = diag_read_obj(id, &size, &n);
 	if (rc == -ENOENT) {
 		shell_error(sh, "%llu: not bound", (unsigned long long)id);
 		return rc;
@@ -454,21 +461,21 @@ static int cmd_show(const struct shell *sh, size_t argc, char **argv)
 		return rc;
 	}
 	if (argc > 2) {
-		rc = diag_force(id, t, g_buf, n, size, &c);
+		rc = diag_force(id, t, diag_buf, n, size, &c);
 		if (rc < 0) {
 			shell_error(sh, "%llu: %zu bytes, too short for %s",
 				    (unsigned long long)id, size, argv[2]);
 			return rc;
 		}
 	} else {
-		diag_classify(id, g_buf, n, size, &c);
+		diag_classify(id, diag_buf, n, size, &c);
 	}
-	diag_decode(sh, id, &c, g_buf, n, size);
+	diag_decode(sh, id, &c, diag_buf, n, size);
 
 	/* A reference to nothing: a logring's reserved next id at the tail,
 	 * a structure created lazily, or damage. */
 	struct diag_ref refs[REFS_MAX];
-	const int k = diag_refs(&c, g_buf, n, refs, ARRAY_SIZE(refs));
+	const int k = diag_refs(&c, diag_buf, n, refs, ARRAY_SIZE(refs), NULL);
 
 	for (int i = 0; i < k; i++) {
 		if (!blob_db_exists(refs[i].id)) {
@@ -494,10 +501,28 @@ static int cmd_formats(const struct shell *sh, size_t argc, char **argv)
 			shell_print(sh, "%-9s   %s", "", ti->variant[v]);
 		}
 	}
-	shell_print(sh, "Types without a magic (kvbucket, logentry, cbor, and "
-		    "persondb) are guessed from their layout: [shape].");
+	shell_print(sh, "Types without a magic (kvbucket, logentry, cbor, "
+		    "persondb and superblk) are guessed from their layout: "
+		    "[shape].");
 	return 0;
 }
+
+SHELL_STATIC_SUBCMD_SET_CREATE(sub_diag_app,
+	SHELL_CMD_ARG(list, NULL,
+		      "the applications in the store, and the registry "
+		      "entries that are not one",
+		      diag_cmd_app_list, 1, 0),
+	SHELL_CMD_ARG(show, NULL,
+		      "<app> the containers one application owns; <app> is a "
+		      "registry key: PADB, PADB/1 or a 64-bit number",
+		      diag_cmd_app_show, 2, 0),
+	SHELL_COND_CMD_ARG(CONFIG_APP_DIAG_APP_DELETE, delete, NULL,
+			   "<app> [yes] destroy an application's containers, "
+			   "its superblock and its registry entry; without "
+			   "`yes`, only check that it can be done",
+			   diag_cmd_app_delete, 2, 1),
+	SHELL_SUBCMD_SET_END
+);
 
 SHELL_STATIC_SUBCMD_SET_CREATE(sub_diag,
 	SHELL_CMD_ARG(scan, NULL,
@@ -515,6 +540,9 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_diag,
 		      "the structure formats and past variants this build "
 		      "knows",
 		      cmd_formats, 1, 0),
+	SHELL_CMD(app, &sub_diag_app,
+		  "list, show or delete applications (one superblock each)",
+		  NULL),
 	SHELL_SUBCMD_SET_END
 );
 

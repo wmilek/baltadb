@@ -10,6 +10,10 @@
  * used by the libraries, and nothing here calls into a container: the only
  * dependency is the public blob_db API (plus the inspect API to enumerate).
  *
+ * `diag app delete` (diag_apps.c) is the exception to both: it releases
+ * containers, and does so through the containers' own destroy, never on the
+ * word of the formats copied here.
+ *
  * Every judgement is a guess from the bytes. A magic and a length that agree
  * with it make a strong guess; a layout without a magic (a kvhash bucket, a
  * logring entry) is a weak one, reported as "shape". A file body or a spilled
@@ -31,6 +35,8 @@ enum diag_type {
 	DIAG_T_KVDB_META,     /**< kvdb instance meta                         */
 	DIAG_T_BLOBFS_META,   /**< blobfs file-system meta                    */
 	DIAG_T_PADB_SB,       /**< app_cbor_persondb superblock (CBOR)        */
+	DIAG_T_APP_SB,        /**< an application's superblock, in the layout
+			       *   doc/application_model.md §2.1 recommends  */
 	DIAG_T_KVHASH_DIR,    /**< kvhash directory (map root or sub-map)     */
 	DIAG_T_CLOG_ROOT,     /**< logring: root i-node or whole ring         */
 	DIAG_T_KVHASH_BUCKET, /**< kvhash bucket (shape only)                 */
@@ -122,10 +128,55 @@ struct diag_ref {
  *        children are not listed here (they can be hundreds); `diag show`
  *        prints them.
  *
+ * @param more  set if the head has refs that are not in @p out: more than
+ *              @p max, or more than this tool reads; NULL if of no interest
  * @return number of refs written to @p out (at most @p max)
  */
 int diag_refs(const struct diag_class *c, const uint8_t *buf, size_t n,
-	      struct diag_ref *out, int max);
+	      struct diag_ref *out, int max, bool *more);
+
+/* ---- application superblocks ----------------------------------------- */
+
+/** One entry of a superblock's table directory. */
+struct diag_sb_table {
+	uint64_t id;
+	uint64_t root;     /**< the container's root id                   */
+	uint64_t cls;      /**< required, preserve, derived, or newer      */
+	uint64_t schema;
+};
+
+/** The part of a superblock every application writes alike. */
+struct diag_sb {
+	uint64_t version;
+	uint16_t n_tables;
+	bool     more;     /**< it lists more tables than fit in @ref t    */
+	struct diag_sb_table t[CONFIG_APP_DIAG_TABLES_MAX];
+};
+
+/**
+ * @brief Read a superblock in the recommended layout, whichever application
+ *        wrote it: a CBOR map with the version under key 1 and the table
+ *        directory, `table_id -> {1: root, 2: class, 3: schema}`, under key
+ *        2. Every other key is the application's own and is skipped.
+ *
+ * @retval 0       @p sb filled
+ * @retval -EILSEQ not a superblock in that layout
+ */
+int diag_sb_decode(const uint8_t *buf, size_t size, struct diag_sb *sb);
+
+/** Name of a table's class, or "?" for one newer than this tool. */
+const char *diag_sb_class_name(uint64_t cls);
+
+/** The L2 containers a directory entry can name. */
+enum diag_container {
+	DIAG_C_NONE,       /**< not a container, or in a format or a state
+			    *   today's libraries do not read             */
+	DIAG_C_KVHASH,
+	DIAG_C_LOGRING,
+};
+
+/** Which library's container @p c is the root of. */
+enum diag_container diag_container(const struct diag_class *c);
 
 /* ---- root registry keys --------------------------------------------- */
 
@@ -170,5 +221,77 @@ bool diag_cbor_array(struct diag_cbor *c, uint64_t *n);
 bool diag_cbor_map(struct diag_cbor *c, uint64_t *n);
 /** Skip one whole item. */
 bool diag_cbor_skip(struct diag_cbor *c);
+
+/** A map being read pair by pair, of definite or indefinite length: zcbor
+ *  writes the latter unless CONFIG_ZCBOR_CANONICAL is set. */
+struct diag_cbor_pairs {
+	uint64_t left;
+	bool indef;
+};
+
+/** Enter a map (major 5). */
+bool diag_cbor_pairs_begin(struct diag_cbor *c, struct diag_cbor_pairs *m);
+/** True if another pair follows: read its key and its value, or skip them.
+ *  False at the end of the map, which is consumed, and on error. */
+bool diag_cbor_pairs_next(struct diag_cbor *c, struct diag_cbor_pairs *m);
+
+/* ---- what the command files share (diag_shell.c) ---------------------- */
+
+/** The object being looked at. One at a time: the shell thread is the only
+ *  user, and every function below that reads an object overwrites it. */
+extern uint8_t diag_buf[CONFIG_APP_DIAG_BUF_SIZE];
+
+struct blob_db_inspect_info;
+
+/** Fill @p in, or say on the shell why not and return a negative errno. */
+int diag_need_mount(const struct shell *sh, struct blob_db_inspect_info *in);
+
+int diag_parse_u64(const struct shell *sh, const char *s, uint64_t *out);
+
+/** Read an object, or its first sizeof(diag_buf) bytes, into diag_buf. */
+int diag_read_obj(uint64_t id, size_t *size, size_t *n);
+
+/** Read an object into diag_buf and print its one-line summary, or that it
+ *  is unbound or unreadable; @p c->type is then DIAG_T_COUNT. */
+void diag_print_obj(const struct shell *sh, const char *prefix, uint64_t id,
+		    struct diag_class *c, size_t *size, size_t *n);
+
+/** A registry key as `'PADB'/0x00000000 persondb`, or as one number when
+ *  its FourCC does not print. `diag app` takes either back. */
+void diag_key_text(uint64_t key, char *out, size_t sz);
+
+/** Longest diag_key_text(), NUL included. */
+#define DIAG_KEY_TEXT_MAX 40
+
+/** What points at an id, from the registry down one level. */
+struct diag_hint {
+	uint64_t id;
+	uint64_t key;       /**< registry key it is reached through      */
+	uint64_t parent;    /**< the root it hangs off; 0 for a root     */
+	const char *label;  /**< field in the parent                     */
+	bool seen;
+};
+
+/** The registry's roots, in its order, then what each root points at. */
+struct diag_hints {
+	struct diag_hint h[CONFIG_APP_DIAG_HINTS_MAX];
+	int n;
+	bool more;          /**< there are others, that are not here     */
+};
+
+extern struct diag_hints diag_hints;
+
+/**
+ * @brief Fill diag_hints.
+ * @retval 0       filled; diag_buf holds the last root read
+ * @retval -EINVAL id 1 holds no root registry
+ */
+int diag_hints_load(void);
+
+/* ---- `diag app` (diag_apps.c) ---------------------------------------- */
+
+int diag_cmd_app_list(const struct shell *sh, size_t argc, char **argv);
+int diag_cmd_app_show(const struct shell *sh, size_t argc, char **argv);
+int diag_cmd_app_delete(const struct shell *sh, size_t argc, char **argv);
 
 #endif /* APP_DIAG_DIAG_H_ */

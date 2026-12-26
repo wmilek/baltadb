@@ -18,15 +18,10 @@ from pathlib import Path
 import pytest
 from twister_harness import DeviceAdapter, Shell
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / 'scripts'))
-sys.path.insert(0, str(HERE))
-import blob_db_export as bx  # noqa: E402
-import diag_fixtures as fx   # noqa: E402
-
-
-def _has(lines: list[str], text: str) -> bool:
-    return any(text in line for line in lines)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import diag_fixtures as fx       # noqa: E402
+import diag_store                # noqa: E402
+from diag_store import has as _has   # noqa: E402
 
 
 def _row(lines: list[str], oid: int) -> str:
@@ -38,19 +33,13 @@ def _row(lines: list[str], oid: int) -> str:
 
 @pytest.fixture(scope='module')
 def store(dut: DeviceAdapter, shell: Shell):
-    lines = shell.exec_command('blob_db format yes')
-    assert _has(lines, 'formatted and mounted'), lines
-    for line in bx.pack_lines({'next_id': fx.NEXT_ID}, fx.objects()):
-        dut.write(f'blob_db import {line}\n'.encode())
-        replies = [r for r in bx.scan(dut.readlines_until(
-            regex=r'%BDB1 [AN] ', timeout=5.0))[0] if r.type in ('A', 'N')]
-        assert len(replies) == 1 and replies[0].type == 'A', (line, replies)
+    diag_store.load(dut, shell, fx.NEXT_ID, fx.objects())
     return shell
 
 
 # id -> (type, variant prefix, a field of its summary)
 EXPECTED = {
-    1:  ('rootreg', 'v1', 'entries=5'),
+    1:  ('rootreg', 'v1', 'entries=6'),
     10: ('kvdb', 'v1', 'name="cfg" backend=hash map=11'),
     11: ('kvhash', 'v3', 'n=4 depth=1 bound=2'),
     20: ('blobfs', 'v2', 'dir_root=21 rename-in-flight'),
@@ -67,6 +56,7 @@ EXPECTED = {
     59: ('blobfs', 'v2', 'rename-in-flight'),
     60: ('blobfs', 'v2', 'rename-in-flight'),
     57: ('persondb', 'v1', 'people_maps=2 cred=72'),
+    80: ('superblk', '', 'version=7 tables=3'),
 }
 
 # Recognised by layout alone: listed by `scan -a` only.
@@ -96,6 +86,7 @@ def test_scan(store: Shell):
     assert '<- 10.struct_root' in _row(lines, 11)
     assert '<- 20.rename_body' in _row(lines, 23)
     assert '<- 40.waypoint' in _row(lines, 42)
+    assert '<- 80.table' in _row(lines, 86)
 
     # A dying directory, and one whose length lies.
     assert _has(lines, 'destroy committed, children being released')
@@ -145,6 +136,9 @@ def test_roots(store: Shell):
     ('diag show 35', ['"p00000001" = {1: 1, 2: "Ada"']),
     ('diag show 30', ['table 1 people      -> 31',
                       'table 2 credentials -> 32']),
+    ('diag show 80', ['version 7, 3 tables',
+                      'table 5      -> 86     class preserve, schema 2',
+                      '3: "cfg"']),
     ('diag show 57', ['people[1] -> 71', 'credentials -> 72',
                       'people 70 is not bound']),
     ('diag show 50', ['seq 1           3 B  "abc"',

@@ -14,6 +14,7 @@ target_sources(app PRIVATE src/main.c)
 # `diag`: structure recognition, with the formats compiled in here.
 target_sources_ifdef(CONFIG_APP_DIAG_STRUCT app PRIVATE
 	src/diag_shell.c
+	src/diag_apps.c
 	src/diag_decode.c
 	src/diag_cbor.c
 )

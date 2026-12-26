@@ -31,7 +31,8 @@ firmware versions. `app_cbor_persondb` follows both, and each point names where.
    data model or access interface should preferably register only one item in
    the root registry, an object which is called the superblock. Its actual
    format is not specified, but it is supposed to have references to all
-   persistent objects which are in use.
+   persistent objects which are in use. §2.1 gives a layout that tools can
+   read.
 
    Technically an application may register anything. But the registry is
    shared by every application on the partition and holds only
@@ -84,6 +85,32 @@ know. This is persondb's model (`DESIGN.md` §12.3–12.4).
 The superblock lists the application's containers as a directory,
 `table_id → { root, class, schema }`. A newer firmware adds a table by adding
 an entry; the tables an older firmware knows are where they were.
+
+If every application writes its directory the same way, a tool can list and
+remove an application it has never heard of. The recommended layout is one
+CBOR map:
+
+```none
+{ 1: version,
+  2: { table_id: { 1: root, 2: class, 3: schema }, ... },
+  ... }                         keys 3 and up: the application's own
+```
+
+All of these are unsigned integers. `root` is the container's root id, `class`
+is 0 for required, 1 for preserve and 2 for derived (§2.2). The version belongs
+to the application and changes as it likes, but keys 1 and 2 keep this meaning
+in every version, so that a tool can read them all.
+
+The directory is then the complete list of what the application owns: every
+container is in it, once, and no container is shared with another application.
+A container that only a value inside another container names, such as one log
+per user with its root id kept in a map, is out of a tool's sight, and only the
+application itself can release it.
+
+*In persondb:* superblock version 2 has this layout
+(`persondb/person_cbor.c`). *On a device or an image:* `diag app` in
+`app_diag` lists the applications in a store and their containers, and deletes
+an application.
 
 ### 2.2 Classes — what an older build does with a table it does not know
 
