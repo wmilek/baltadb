@@ -1,183 +1,192 @@
-# app_diag — kvdb diagnostics shell
+# app_diag — BaltaDB diagnostics
 
-An application that does nothing but expose a shell over the storage stack.
-The same source builds for the nRF5340-DK, where it is the on-device
-diagnostics firmware, and for `native_sim`, where it is a host tool working on
-a partition image. The plan it is the first step of is
+A shell for looking inside a BaltaDB store: what the partition holds, which
+objects are live, what structure each one is, and whether the store mounts.
+It is also how a store's content is taken off a device and put back.
+
+## Two parts: on the device and on the host
+
+```
+        ON THE DEVICE                                  ON THE HOST
+ ┌─────────────────────────────┐              ┌──────────────────────────────────┐
+ │ app_diag firmware           │  raw flash   │ app_diag built for native_sim    │
+ │ nRF5340-DK · nRF54L15-DK    │  dump (probe)│ the same shell, on an image file │
+ │                             │ ───────────► │   ./zephyr.exe --kvdb=image.bin  │
+ │ shell on the console UART,  │              │                                  │
+ │ working on the live store   │  export      │ scripts/blob_db_export.py        │
+ │                             │  capture     │ checks and unpacks an export     │
+ │                             │ ───────────► │ capture, and turns it back into  │
+ │                             │ ◄─────────── │ import commands for either shell │
+ │                             │  import lines│                                  │
+ └─────────────────────────────┘              └──────────────────────────────────┘
+```
+
+- **On the device**, `app_diag` is a firmware image you flash in place of the
+  product firmware. Its shell runs on the board's console and works on the
+  store in the board's flash.
+- **On the host**, the very same firmware is built for `native_sim`. Its
+  simulated flash device is the storage partition and nothing else, so the
+  file backing it *is* a partition image: a dump read from a device with a
+  debug probe opens unchanged, and an image made on the host can be programmed
+  back.
+- **The host script** `scripts/blob_db_export.py` is the other half of
+  `blob_db export` and `blob_db import`. It checks a console capture, unpacks
+  the objects into files, and turns a capture or a directory of files back
+  into import commands.
+
+Both shells run the same code, so every command below works in both places,
+and the host reads the format with the library that wrote it: there is no
+second implementation of the format to drift from the first. The plan this is
+the first step of is
 [`doc/proposals/2026-11-02-kvdb-tools.md`](../doc/proposals/2026-11-02-kvdb-tools.md).
 
-## What it contains
+## Commands
 
-The groups the libraries and Zephyr provide, plus one of the app's own,
-`diag`, which names and decodes the structures in the store.
+The last column says whether a command can change the store. Commands from
+`blob_db` other than `mount`, `format` and `iostats` answer
+`blob_db not mounted` until the store is mounted ([below](#nothing-mounts-on-its-own)).
 
-| Group | Source | Needs a mount | Writes |
-|---|---|---|---|
-| `blob_db info` · `stats` · `buckets` · `bucket` · `id` · `dump` | `lib/blob_db/blob_db_shell.c` | yes | no |
-| `blob_db export [id [off len]]` | `lib/blob_db/blob_db_shell_xfer.c` | yes | no |
-| `blob_db maintain [budget]` | `lib/blob_db/blob_db_shell.c` | yes | with a budget: erases |
-| `blob_db iostats [reset]` | same (`CONFIG_BLOB_DB_IOSTATS`) | no | no |
-| `blob_db mount` · `unmount` | same (`CONFIG_BLOB_DB_SHELL_ADMIN`) | no | `mount` may: see below |
-| `blob_db format yes` | same (`CONFIG_BLOB_DB_SHELL_ADMIN`) | no | erases the partition; leaves it mounted |
-| `blob_db import <line>` | `blob_db_shell_xfer.c` (`CONFIG_BLOB_DB_SHELL_ADMIN`) | yes, freshly formatted | binds objects |
-| `flash read` · `write` · `erase` · … | Zephyr `CONFIG_FLASH_SHELL` | no | `write`, `erase`, `copy`, `load`, `test` |
-| `kernel …`, `device list` | Zephyr kernel and device shells | no | no |
-| `kernel reboot cold` · `warm` | Zephyr kernel shell (`CONFIG_REBOOT`) | no | no; the store sees a power cut between operations |
-| `diag scan [-a]` · `roots` · `show <id> [type]` · `formats` | `app_diag/src/diag_*.c` (`CONFIG_APP_DIAG_STRUCT`) | yes (`formats`: no) | no |
+### `blob_db`: inspect the object store
 
-## No automatic mount
+From `lib/blob_db/blob_db_shell.c` (`CONFIG_BLOB_DB_SHELL`).
 
-`blob_db_mount()` is not read-only. It finishes an interrupted compaction from
-the scratch seal, formats a partition whose master sectors both read as
-erased, and on UBI attaches (or formats) the volume. Any of those can destroy
-the state a diagnostic session was opened to look at, so by default nothing
-mounts:
+| Command | What it does | Writes |
+|---|---|---|
+| `blob_db info` | the format, the geometry (partition, sectors, buckets, slots), the active master, feature flags and the next id; reads no flash | no |
+| `blob_db stats [top_n]` | occupancy of the whole store and how full the buckets are; lists the `top_n` fullest (default 5) | no |
+| `blob_db buckets [first [count]]` | per-bucket occupancy table, never-used buckets skipped | no |
+| `blob_db bucket <bid>` | one bucket slot by slot | no |
+| `blob_db id <id>` | where an id lives: its bucket, its state and its slot history | no |
+| `blob_db dump <id> [max_bytes]` | hex dump of an object's payload (default 256 bytes) | no |
+| `blob_db iostats [reset]` | flash read, write and erase counters, in operations and bytes; `reset` clears them | no |
+| `blob_db maintain [budget]` | without a budget, only reports whether maintenance is waiting; with one, runs up to that many steps now, ahead of the writes that would need them | with a budget: erases |
 
-- `main()` mounts only with `CONFIG_APP_DIAG_MOUNT_AT_BOOT=y` (default `n`).
-  Otherwise the store is mounted when `blob_db mount` (or
-  `blob_db format yes`) is typed.
-- `CONFIG_BLOB_DB_AUTOFORMAT_ON_CORRUPT=n` and `CONFIG_BLOB_DB_MAINT_WORK=n`
-  are pinned in `prj.conf`.
-- blobfs is not built, so the file system it registers cannot be a path to a
-  mount either.
+### `blob_db`: mount, format, export and import
 
-Until then the `blob_db` inspection commands answer `blob_db not mounted`,
-and the partition is reached only through the `flash` commands. On
-`native_sim` a session without a mount leaves the image byte-identical.
+`mount`, `unmount`, `format` and `import` need `CONFIG_BLOB_DB_SHELL_ADMIN`,
+which `app_diag` enables and a product build should not.
 
-`blob_db mount` writes nothing when it refuses. `-ENOTSUP` means a format or
-geometry this build does not support. `-EIO` means a flash error, or no usable
-master on a partition that is not blank. `blob_db format yes` discards such a
-store; without the word `yes` it does nothing.
+| Command | What it does | Writes |
+|---|---|---|
+| `blob_db mount` | mounts the store; refuses, without writing, a format or geometry this build does not read | may: it finishes an interrupted compaction and formats a blank partition |
+| `blob_db unmount` | unmounts the store | no |
+| `blob_db format yes` | erases the partition and starts an empty store, left mounted; without `yes` it does nothing | **destroys every object** |
+| `blob_db export` | prints every live object as checksummed text lines (`%BDB1 …`) | no |
+| `blob_db export <id>` | prints one object | no |
+| `blob_db export <id> <off> <len>` | prints the data lines of one range again, to resend a damaged line | no |
+| `blob_db import <line>` | restores one line of `export` output into a freshly formatted store, keeping every id and `next_id`; answers `A` (accepted) or `N` (refused). Without a line: progress | binds objects |
 
-## Logging
+The line format, the replies and the limits are in
+[`doc/tools/blob_db_export.md`](../doc/tools/blob_db_export.md).
 
-The build compiles in the stack's debug messages, which a product build leaves
-out, and shows them from boot: `blob_db` (including the store backend) and UBI
-at DBG. Mount's classification of the two masters (`master A=ok B=erased`,
-`A=foreign`) and the reason for a refusal are logged by the library. The
-shell's reply lists what each refusal can mean and the remedy for each, and
-the log line above it says which one happened.
+### `diag`: recognise the structures
 
-Logging is immediate, so a message prints before the shell's reply to the
-command that caused it, and a burst is not dropped. `log enable inf blob_db`
-(or `wrn`, or another module) turns a module down at run time.
-
-## Geometry and format
-
-An image is readable only by a build that matches the firmware that wrote it:
-
-- **Geometry:** the storage partition is 8 MB with 64 KB erase blocks and
-  4 B write alignment, the nRF5340-DK's MX25R64 partition (the same overlay
-  as `app_perf_blob_db`).
-- **Backend:** UBI, with the built-in key. A store sealed with
-  `CONFIG_BLOB_DB_UBI_KEY_APP` cannot be attached without that key.
-- **Format options:** `BLOB_DB_LARGE_PAYLOADS` and `BLOB_DB_MAX_PAYLOAD_LEN`
-  must match.
-
-Pass any of these as `-D` options to match another firmware.
-
-## Host tool (native_sim)
-
-```bash
-west build -b native_sim -d build/diag baltadb/app_diag
-```
-
-On `native_sim` the store has a simulated flash device of its own. The
-partition starts at offset 0 of that device and fills it, so the device's
-backing file *is* a partition image. The flash simulator names its options
-after the device label:
-
-```bash
-./build/diag/zephyr/zephyr.exe --kvdb=storage.bin
-```
-
-- Always pass `--kvdb`. Without it the store uses `flash1.bin` in the current
-  directory.
-- A file that does not exist is created and erased (8 MB of `0xff`).
-- `--kvdb_in_ram` works on a blank in-RAM device and writes no file.
-
-The shell is on the terminal the tool was started from, so commands can also
-be piped in. `-stop_at=<seconds>` ends the run. `kernel reboot cold` re-runs
-the tool with the same arguments, so the image named by `--kvdb` carries
-across it. Each reboot starts the run, and `-stop_at`, from zero:
-
-```bash
-printf 'blob_db info\nblob_db stats\n' | \
-  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=2
-```
-
-To inspect the store, mount it first:
-
-```bash
-printf 'blob_db mount\nblob_db info\nblob_db stats\n' | \
-  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=2
-```
-
-Make a copy of the image first if it must stay as it was: the mount may
-write to it. To get a fresh empty store in a new file, run
-`blob_db format yes`.
-
-In the shell, the store's flash device is `flash-controller@80000000`:
-
-```
-kvdb:~$ flash read flash-controller@80000000 0 32
-00000000: 55 42 49 23 01 00 00 00  00 00 00 00 00 00 00 02 |UBI#.... ........|
-```
-
-## Export and import
-
-`blob_db export` prints every live object as checksummed text lines
-(`%BDB1 ...`), and `blob_db import` takes them back into a freshly formatted
-store, one line per command, keeping every id and `next_id`. The format, the
-replies and the limits are in
-[`doc/tools/blob_db_export.md`](../doc/tools/blob_db_export.md). The host side
-is `scripts/blob_db_export.py`.
-
-Each line carries its own CRC, so log output printed between or inside the
-lines does no harm: `verify` drops a damaged line and names the
-`blob_db export <id> <off> <len>` command that prints its data again.
-
-```bash
-printf 'blob_db mount\nblob_db export\n' | \
-  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=10 > dump.log
-python3 baltadb/scripts/blob_db_export.py verify dump.log
-python3 baltadb/scripts/blob_db_export.py extract dump.log -o store/
-```
-
-Restoring into a new image on the host is a pipe. `-no-rt` runs the
-simulation as fast as the host can, so a large dump does not take its
-simulated time in real time:
-
-```bash
-python3 baltadb/scripts/blob_db_export.py commands --format dump.log | \
-  ./build/diag/zephyr/zephyr.exe --kvdb=restored.bin -no-rt -stop_at=600
-```
-
-The same works from `store/`, after editing it, or with a directory made by
-hand (a `manifest.json` as `extract` writes it). Since a dump holds objects,
-not sectors, the restoring build may differ from the one that exported:
-another geometry, the other backend, a later format.
-
-The host build stages objects of up to 128 KB
-(`CONFIG_BLOB_DB_SHELL_IMPORT_BUF_SIZE`); a device build, one slot's payload
-by default. On a device, `import` lines have to be sent one at a time, each
-after the previous reply: the shell has no flow control on its input.
-
-## Structure recognition (`diag`)
-
-blob_db stores ids and bytes; it does not know what an object is. `diag`
-recognises the structures the libraries build on it from the bytes alone, and
-prints them:
+From `app_diag/src/diag_*.c` (`CONFIG_APP_DIAG_STRUCT`). `blob_db` stores ids
+and bytes; `diag` tells from the bytes what each object is. All of them only
+read.
 
 | Command | What it does |
 |---|---|
-| `diag scan` | classifies every live object; lists the structure heads, anything suspect, and what the registry points at; then a count and byte total per type and variant |
+| `diag scan` | classifies every live object; lists the structure heads, anything suspect and what the registry points at, then a count and byte total per type and variant |
 | `diag scan -a` | the same, listing every object |
 | `diag roots` | the root registry (id 1), each root, and what each root points at |
 | `diag show <id>` | one object decoded in full, every id it references included |
-| `diag show <id> <type>` | decoded as `<type>`, whatever it looks like: a bucket or a log entry carries no magic |
-| `diag formats` | the types and the variants this build knows |
+| `diag show <id> <type>` | the object decoded as `<type>`, whatever it looks like: a bucket or a log entry carries no magic |
+| `diag formats` | the types, and the past variants of each, that this build knows; needs no mount |
+
+### Zephyr commands included
+
+| Command | What it does | Writes |
+|---|---|---|
+| `flash read [<device>] <addr> [<count>]` | reads raw bytes, mounted or not | no |
+| `flash page_info [<device>] <addr>` | the erase page that holds an address | no |
+| `flash write` · `erase` · `copy` · `load` · `test` | raw writes and erases, bypassing the store | **yes** |
+| `kernel reboot cold` · `warm` | reboots; to the store it is a power cut between two operations | no |
+| `kernel …` · `device list` | threads, stacks, uptime; the devices and their state | no |
+| `log enable <level> <module>` | changes a module's log level at run time, e.g. `log enable inf blob_db` | no |
+
+The store's flash device is named `flash-controller@80000000` on `native_sim`;
+on a board, `device list` shows it.
+
+### Host script: `scripts/blob_db_export.py`
+
+| Command | What it does |
+|---|---|
+| `verify LOG...` | checks a capture: drops lines whose CRC fails, reports what is missing, and prints the `blob_db export <id> <off> <len>` commands that fetch it again |
+| `extract LOG... -o DIR` | writes every object to `DIR/<id>.bin`, with `DIR/manifest.json` |
+| `pack DIR` | makes a dump from such a directory, edited or made by hand, to stdout |
+| `commands [--format] LOG...` or `DIR` | the `blob_db import` lines that restore the dump, to feed to a shell; `--format` starts with `blob_db format yes` |
+
+Several captures are merged, so the output of resend commands can be passed
+after the original capture; `-` reads stdin.
+
+## Nothing mounts on its own
+
+`blob_db_mount()` is not read-only. It finishes an interrupted compaction,
+formats a partition whose master sectors both read as erased, and on UBI
+attaches or formats the volume. Any of those could destroy the state a
+diagnostic session was opened to look at, so nothing mounts until you ask:
+
+- `main()` mounts only with `CONFIG_APP_DIAG_MOUNT_AT_BOOT=y` (default `n`).
+  Otherwise `blob_db mount`, or `blob_db format yes`, does it.
+- `CONFIG_BLOB_DB_AUTOFORMAT_ON_CORRUPT=n` and `CONFIG_BLOB_DB_MAINT_WORK=n`
+  are pinned in `prj.conf`.
+- blobfs is not built, so its file system cannot mount the store either.
+
+Until then the partition is reached only through the `flash` commands, and on
+`native_sim` a session without a mount leaves the image byte-identical.
+
+When `blob_db mount` refuses, it writes nothing. `-ENOTSUP` means a format or
+geometry this build does not read; `-EIO` means a flash error, or no usable
+master on a partition that is not blank. The reply lists what each refusal
+can mean and the remedy, and the log line above it says which one happened.
+
+## On the device
+
+Build for the board, flash it, and open the board's console.
+
+```bash
+west build -b nrf5340dk/nrf5340/cpuapp -d build/diag_dk baltadb/app_diag
+west flash -d build/diag_dk
+```
+
+- **nRF5340-DK:** the shell is on the console UART. The storage partition is
+  the first 8 MB of the external MX25R64 on QSPI. A raw dump of that range
+  opens unchanged in the host build.
+- **nRF54L15-DK** (`-b nrf54l15dk/nrf54l15/cpuapp`): the shell is on the first
+  VCOM. The storage partition is the whole MX25R64 (8 MB, 64 KB erase blocks),
+  which on this board is on SPI00, so its write block is 1 B. An image from
+  this board does not open in the nRF5340-DK build or the default `native_sim`
+  build, nor the other way round. The SoC's internal `storage_partition` is
+  removed, so `storage` names the external part only.
+
+On a device, send `import` lines one at a time, each after the previous reply:
+the shell has no flow control on its input. A device build stages one slot's
+payload per object by default (`CONFIG_BLOB_DB_SHELL_IMPORT_BUF_SIZE`).
+
+## On the host
+
+```bash
+west build -b native_sim -d build/diag baltadb/app_diag
+./build/diag/zephyr/zephyr.exe --kvdb=storage.bin
+```
+
+- Always pass `--kvdb=<image>`; without it the store uses `flash1.bin` in the
+  current directory. A file that does not exist is created and erased (8 MB
+  of `0xff`). `--kvdb_in_ram` works on a blank in-RAM device and writes no
+  file.
+- The shell is on the terminal, so commands can be piped in, and
+  `-stop_at=<seconds>` ends the run.
+- `kernel reboot cold` re-runs the tool with the same arguments, so the image
+  carries across it; each reboot starts the run, and `-stop_at`, from zero.
+- Mounting may write to the image: copy it first if it must stay as it was.
+
+### Inspect an image
+
+```bash
+printf 'blob_db mount\nblob_db info\ndiag roots\ndiag scan\n' | \
+  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=2
+```
 
 ```
 kvdb:~$ diag roots
@@ -195,8 +204,55 @@ kvdb:~$ diag show 6 kvbucket
   [0] "wifi.psk" = spilled 100 B -> 5
 ```
 
-What it knows, with the variants earlier firmware wrote, so that an old image
-is named and decoded too:
+### Take the content off and put it back
+
+Export from either shell into a capture, check it, and unpack it:
+
+```bash
+printf 'blob_db mount\nblob_db export\n' | \
+  ./build/diag/zephyr/zephyr.exe --kvdb=storage.bin -stop_at=10 > dump.log
+python3 baltadb/scripts/blob_db_export.py verify dump.log
+python3 baltadb/scripts/blob_db_export.py extract dump.log -o store/
+```
+
+Each line carries its own CRC, so log output printed between or inside the
+lines does no harm. Restoring into a new image is a pipe; `-no-rt` runs the
+simulation as fast as the host can:
+
+```bash
+python3 baltadb/scripts/blob_db_export.py commands --format dump.log | \
+  ./build/diag/zephyr/zephyr.exe --kvdb=restored.bin -no-rt -stop_at=600
+```
+
+The same works from `store/` after editing it, or from a directory made by
+hand. A dump holds objects, not sectors, so the restoring build may differ
+from the one that exported: another geometry, the other back end, a later
+format. The host build stages objects of up to 128 KB.
+
+## The build must match the image
+
+Geometry and format are compiled in, so a build reads only an image written
+by firmware with the same:
+
+- **geometry:** 8 MB storage partition, 64 KB erase blocks, 4 B write
+  alignment — the nRF5340-DK's MX25R64 partition, the same overlay as
+  `app_perf_blob_db`;
+- **back end:** UBI, with the built-in key; a store sealed with
+  `CONFIG_BLOB_DB_UBI_KEY_APP` cannot be attached without that key;
+- **format options:** `CONFIG_BLOB_DB_LARGE_PAYLOADS` and
+  `CONFIG_BLOB_DB_MAX_PAYLOAD_LEN`. The default payload cap is 256; for
+  firmware that formats with a larger one, match it, e.g.
+  `-DCONFIG_BLOB_DB_MAX_PAYLOAD_LEN=16384`.
+
+Pass any of these as `-D` options to match another firmware. A mismatch is
+refused at mount, without writing.
+
+## Reference
+
+### What `diag` recognises
+
+It knows the variants earlier firmware wrote too, so an old image is named and
+decoded as well:
 
 | Type | Recognised by | Variants |
 |---|---|---|
@@ -211,56 +267,37 @@ is named and decoded too:
 | `cbor` | one well-formed CBOR array or map | e.g. a spilled persondb record |
 
 Each verdict is a guess from bytes. A magic whose length checks agree is a
-strong one. A type without a magic is marked `[shape]`, and a magic whose
-other fields disagree is marked `[suspect: ...]`. A file body or a spilled
-value can hold any bytes, another structure's magic included. Spilled keys and
-values and file bodies have no layout to recognise and count as `unknown`.
-
-The formats are copied into `src/diag_decode.c`, with the commit each layout
-comes from. The libraries carry no diagnostic code. When a library changes a
-format, add the new variant there and keep the old one.
-`pytest/diag_fixtures.py` builds an object of each, which
-`app.diag.structs` imports and checks.
-
-The commands only read: `blob_db_size()`, `blob_db_read()` and the inspect
-API. An object is read into one buffer of `CONFIG_APP_DIAG_BUF_SIZE` bytes
-(default: one payload), and a larger one is judged by its first bytes.
+strong one; a type without a magic is marked `[shape]`, and a magic whose other
+fields disagree is marked `[suspect: ...]`. A file body or a spilled value can
+hold any bytes, another structure's magic included; spilled keys and values and
+file bodies have no layout to recognise and count as `unknown`.
 
 `scan` and `roots` report a registered root, or a field of one, that names no
-object, as `unbound`. That is normal for a structure created lazily, or one a
+object as `unbound`. That is normal for a structure created lazily, or one a
 crash interrupted before its first bind. Telling a leaked object from a live
 one needs the whole reference graph, which is step 4 of the
 [tools plan](../doc/proposals/2026-11-02-kvdb-tools.md).
 
-## On the device (nRF5340-DK)
+The commands use only `blob_db_size()`, `blob_db_read()` and the inspect API.
+An object is read into one buffer of `CONFIG_APP_DIAG_BUF_SIZE` bytes (default:
+one payload); a larger one is judged by its first bytes.
 
-```bash
-west build -b nrf5340dk/nrf5340/cpuapp -d build/diag_dk baltadb/app_diag
-```
+The formats are copied into `src/diag_decode.c`, with the commit each layout
+comes from; the libraries carry no diagnostic code. When a library changes a
+format, add the new variant there and keep the old one.
+`pytest/diag_fixtures.py` builds an object of each, which `app.diag.structs`
+imports and checks.
 
-The shell runs on the board's console UART. The storage partition is the first
-8 MB of the external MX25R64. A raw dump of that range opens unchanged with
-`--kvdb=` on the host build.
+### Logging
 
-## On the device (nRF54L15-DK)
+The build compiles in the stack's debug messages, which a product build leaves
+out, and shows them from boot: `blob_db` (including its back end) and UBI at
+DBG. Mount logs its classification of the two masters (`master A=ok
+B=erased`, `A=foreign`) and the reason for a refusal. Logging is immediate, so
+a message prints before the shell's reply to the command that caused it, and a
+burst is not dropped.
 
-```bash
-west build -b nrf54l15dk/nrf54l15/cpuapp -d build/diag_n54 baltadb/app_diag
-```
-
-The shell runs on the board's first VCOM. The storage partition is the whole
-MX25R64 (8 MB, 64 KB erase blocks), which on this board is on SPI00 rather
-than QSPI, so its write block is 1 B: an image from this board does not open
-on the nRF5340-DK build or on `native_sim`'s default geometry, nor the other
-way round. The SoC's internal `storage_partition` is removed so that
-`storage` names the external part only.
-
-`BLOB_DB_MAX_PAYLOAD_LEN` defaults to 256, but firmware storing larger
-records formats with a larger cap; match it, for example
-`-DCONFIG_BLOB_DB_MAX_PAYLOAD_LEN=16384`, before mounting that firmware's
-store.
-
-## Tests
+### Tests
 
 `sample.yaml` runs these scenarios on `native_sim` under twister:
 
@@ -281,3 +318,5 @@ store.
 - `app.diag.structs`: `pytest/test_structs.py` imports an object in each
   format `diag` knows, current and past (`pytest/diag_fixtures.py`), and
   checks `scan`, `scan -a`, `roots` and `show`.
+
+CI also builds the nRF5340-DK firmware.
