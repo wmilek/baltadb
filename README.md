@@ -63,7 +63,9 @@ How it answers the four problems:
 2. **Partitions.** All data lives in one shared pool. Data structures grow and
    shrink inside it, instead of in regions fixed at design time.
 3. **Security.** UBI authenticates its metadata with a key from PSA Crypto; a
-   product provisions its own.
+   product provisions its own (`CONFIG_BLOB_DB_KEY_APP`). The data itself can
+   be authenticated (`CONFIG_BLOB_DB_PROTECT_AUTH`) or encrypted and
+   authenticated (`CONFIG_BLOB_DB_PROTECT_AEAD`) on either backend.
 4. **Migration.** Each application keeps one versioned superblock that refers
    to all its data structures. Newer firmware adds structures to it; older
    firmware refuses a store it does not understand and writes nothing.
