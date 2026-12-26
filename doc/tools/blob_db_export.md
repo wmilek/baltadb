@@ -80,7 +80,7 @@ payload. An application writing to the store meanwhile is not stopped: each
 object is consistent, the dump as a whole is not a snapshot. Worse for a
 restore: the header's `next_id` is read before the walk, so an object created
 during the export can carry an id at or past it, and import refuses that
-object. A dump meant for restoring is taken from `app_diag`, which has no
+object. A dump meant for restoring is taken from [`app_diag`](app_diag.md), which has no
 background writers, or with the application's writers stopped.
 `blob_db_export.py` warns about such ids.
 
@@ -150,5 +150,5 @@ python3 scripts/blob_db_export.py pack store/ > dump.txt
 python3 scripts/blob_db_export.py commands --format store/ > restore.txt
 ```
 
-On `native_sim`, the restore is a pipe (§ Host tool in `app_diag/README.md`).
+On `native_sim`, the restore is a pipe (see the [`app_diag` README](https://github.com/wmilek/baltadb/blob/main/app_diag/README.md#3-the-same-build-on-native_sim-on-dumps)).
 Driving a device's serial console line by line is not in the script yet.

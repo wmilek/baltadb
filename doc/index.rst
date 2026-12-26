@@ -40,10 +40,13 @@ consistent across a power cut on its own.
   handling and authenticated metadata (the default), or a raw flash
   partition.
 
-**Tools**: shell commands to inspect, maintain, mount and format a store; a
-diagnostics firmware (``app_diag``) that runs on the device or on a host
-against a copy of the flash; and an export / import text format with a host
-script to check and unpack it.
+**Tools**: shell commands to inspect, maintain, mount and format a store, and
+a diagnostics firmware, :doc:`tools/app_diag`, used three ways: as an
+interactive shell on the device; on the device with a host script that
+collects, checks, unpacks and restores the store's objects (the
+:doc:`tools/blob_db_export`); and built for ``native_sim``, on a dump of the
+flash. It works at three levels: the raw partition (L0), the objects (L1), and
+the structures decoded from them (L1½–L3).
 
 **Evidence**: unit and crash-injection test suites, benchmarks of every layer
 on real boards (nRF5340 DK, nRF52840 DK, Seeed XIAO nRF52840 Sense and
@@ -95,6 +98,7 @@ Reading these pages
    :maxdepth: 1
    :caption: Tools
 
+   tools/app_diag
    tools/blob_db_export
 
 .. toctree::
