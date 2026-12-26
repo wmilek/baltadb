@@ -760,9 +760,10 @@ blob_db iostats [reset]           flash I/O counters (CONFIG_BLOB_DB_IOSTATS)
 `CONFIG_BLOB_DB_SHELL_ADMIN` adds the commands that change the store:
 `mount`, `unmount`, `format yes` and `import`. A product that enables the
 group while it holds container handles leaves it off. The diagnostics
-firmware enables both; [`doc/tools/app_diag.md`](../tools/app_diag.md)
-describes every command, and [`doc/tools/blob_db_export.md`](../tools/blob_db_export.md)
-the export / import format.
+firmware enables both: [`doc/tools/app_diag.md`](../tools/app_diag.md)
+introduces it, its [README](https://github.com/wmilek/baltadb/blob/main/app_diag/README.md) lists every command, and
+[`doc/tools/blob_db_export.md`](../tools/blob_db_export.md) describes the
+export / import format.
 
 These are diagnostics on the implementation, not part of the contract (P6).
 Like the rest of the API, each call takes the blob_db lock, so the shell may
