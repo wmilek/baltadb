@@ -33,6 +33,8 @@ def key(cc: str, instance: int = 0) -> int:
 KVDB_CFG = f'KVDB/0x{fx.fnv1a32("cfg"):08x}'
 # A key whose FourCC does not print.
 RAW_KEY = 0x0102030400000005
+# blob_db's debug log, which this build prints as it happens.
+DELETED = re.compile(r'blob_db\.delete_impl: delete id=(\d+)')
 
 
 def entries(rreg: bytes) -> dict[int, int]:
@@ -194,6 +196,12 @@ def test_delete(store: Shell, name: str, registered: int, gone: set[int]):
     lines = store.exec_command(f'diag app delete {name} yes')
     assert has(lines, 'deleted '), lines
     _same(before, diag_store.dump(store), gone, registered)
+    if name == 'APPX/1':
+        # The log's root goes after its entries. Power lost in between would
+        # otherwise strand them: nothing else names them.
+        order = [int(m[1]) for m in map(DELETED.search, lines) if m]
+        assert {79, 86, 87, 88} <= set(order), lines
+        assert order.index(86) > max(map(order.index, (79, 87, 88))), order
 
     lines = store.exec_command(f'diag app delete {name} yes')
     assert has(lines, 'not in the root registry'), lines

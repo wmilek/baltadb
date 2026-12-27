@@ -451,9 +451,10 @@ accept the root, and its own `destroy` does the releasing.
 
 **Power cuts.** The containers go first, then the superblock, then the registry
 entry. A delete that was cut short is finished by running it again, and
-`diag app show` tells what is left. The exception is a logring:
-`logring_destroy()` deletes its root before its entries, so a cut in between
-leaves entries that nothing names any more.
+`diag app show` tells what is left. A log is emptied (`logring_reset()`) before
+it is destroyed: `logring_destroy()` alone deletes the root before the entries,
+and a cut in between would leave entries that nothing names any more. That can
+still happen to a log with an entry the library cannot read; `delete` says so.
 
 An entry whose superblock is not bound is what the last step would leave, or an
 application whose first build was interrupted. `delete` removes the entry. The

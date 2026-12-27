@@ -407,7 +407,8 @@ static int logs_check(const struct shell *sh)
 	return 0;
 }
 
-static int container_destroy(uint8_t kind, uint64_t root)
+static int container_destroy(const struct shell *sh, uint8_t kind,
+			     uint64_t root)
 {
 	int rc = 0;
 
@@ -417,8 +418,18 @@ static int container_destroy(uint8_t kind, uint64_t root)
 	} else if (kind == DIAG_C_LOGRING) {
 		logring_t log;
 
+		/* logring_destroy() deletes the root before the entries, so
+		 * power lost in between strands them all. logring_reset()
+		 * releases them while the root still names the rest, and
+		 * picks up where it was cut; it leaves destroy the root. */
 		rc = logring_open(root, &log);
 		if (rc == 0) {
+			rc = logring_reset(&log);
+			if (rc < 0) {
+				shell_warn(sh, "log %llu: emptying it: %d; "
+					   "some entries may be left",
+					   (unsigned long long)root, rc);
+			}
 			rc = logring_destroy(&log);
 		}
 #endif
@@ -442,7 +453,8 @@ static int tables_destroy(const struct shell *sh)
 			if (optional != (pass == 1)) {
 				continue;
 			}
-			const int rc = container_destroy(g_kind[i], t->root);
+			const int rc = container_destroy(sh, g_kind[i],
+							 t->root);
 
 			if (rc < 0) {
 				shell_error(sh, "table %llu, container %llu: "

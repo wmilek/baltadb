@@ -215,9 +215,9 @@ def objects() -> dict[int, bytes]:
         41: clog_entry(42, b'first'),
         42: clog_entry(43, b'second'),
 
-        # Another application: a map with one entry spilled both ways, a log caught between the root write of an
-        # eviction and its deletes (79 is what it had yet to delete), and an
-        # empty map.
+        # Another application: a map with one entry spilled both ways, a log
+        # caught between the root write of an eviction and its deletes (79 is
+        # what it had yet to delete), and an empty map.
         80: superblock(7, {1: (81, 0, 1), 5: (86, 1, 2), 9: (90, 2, 1)},
                        {3: 'cfg', 4: [1, 2]}),
         81: kvhash_dir(3, 1, [82, 0, 83]),
