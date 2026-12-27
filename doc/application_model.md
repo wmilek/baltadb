@@ -87,8 +87,9 @@ The superblock lists the application's containers as a directory,
 an entry; the tables an older firmware knows are where they were.
 
 If every application writes its directory the same way, a tool can list and
-remove an application it has never heard of. The recommended layout is one
-CBOR map:
+remove an application it has never heard of, whoever wrote it and wherever its
+source lives. The superblock is all the tool needs; there is nowhere else to
+register. The recommended layout is one CBOR map:
 
 ```none
 { 1: version,
@@ -100,6 +101,11 @@ All of these are unsigned integers. `root` is the container's root id, `class`
 is 0 for required, 1 for preserve and 2 for derived (§2.2). The version belongs
 to the application and changes as it likes, but keys 1 and 2 keep this meaning
 in every version, so that a tool can read them all.
+
+The map is the whole object and fits in one payload. Its keys may come in any
+order, and its lengths may be definite or indefinite, so the default output of
+an encoder such as zcbor will do. The table ids are the application's own
+numbering.
 
 The directory is then the complete list of what the application owns: every
 container is in it, once, and no container is shared with another application.

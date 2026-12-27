@@ -31,8 +31,8 @@ def test_says_so(store: Shell):
         assert has(store.exec_command(cmd), 'incomplete'), cmd
 
 
-# APPX has three tables, PADB two, XXXX no superblock left to read.
-@pytest.mark.parametrize('name', ['APPX/1', 'PADB', 'XXXX/7'])
+# APPX has three tables, SENS two, XXXX no superblock left to read.
+@pytest.mark.parametrize('name', ['APPX/1', 'SENS', 'XXXX/7'])
 def test_deletes_nothing(store: Shell, name: str):
     before = diag_store.dump(store)
     lines = store.exec_command(f'diag app delete {name} yes')

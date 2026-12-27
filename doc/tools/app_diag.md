@@ -34,19 +34,20 @@ and erased.
 **What is stored, and what it means.** At the object level you get ids and
 bytes. One level up, `app_diag` recognises the structures built from those
 objects and decodes them: the root registry and what each application
-registered, kvdb stores and their keys, blobfs directories and files, the
-persondb superblock and its tables, hash maps and their buckets, logs and their
-entries. It also knows the formats earlier firmware wrote, so an old store is
-read as well. An object that looks wrong is marked *suspect*, and an entry that
+registered, kvdb stores and their keys, blobfs directories and files, each
+application's superblock and its tables, hash maps and their buckets, logs and
+their entries. It also knows the formats earlier firmware wrote, so an old store
+is read as well. An object that looks wrong is marked *suspect*, and an entry that
 points at nothing is reported as *unbound*.
 
 **Which applications live in the store, and removing one.** Firmware changes,
 and an application that is gone leaves its data behind. `diag app` lists the
 installed applications and the data structures each one owns, and deletes an
 application with everything that belongs to it, leaving the others as they
-are. It works for any application that describes itself with
-[the recommended superblock](../application_model.md#21-the-table-directory),
-without knowing anything else about it.
+are. It works for any application, yours included, that describes itself with
+[the recommended superblock](../application_model.md#21-the-table-directory).
+The tool knows no application by name, and nothing has to be added to it for a
+new one.
 
 **The data itself, off the device and back.** Every live object can be printed
 on the console as checksummed text lines. A host script checks the capture,
@@ -131,9 +132,9 @@ PC, work on a copy of the image.
   options are passed at build time. A mismatch is refused at mount, without
   writing. An object-level dump does not have this limit.
 - **The structure view does not repair.** `diag` decodes what it finds; it can
-  remove a whole application, but it does not mend a damaged structure, and it cannot yet tell a leaked object from a live one — that
-  needs a walk of the whole reference graph, planned as a layered consistency
-  check.
+  remove a whole application, but it does not mend a damaged structure, and it
+  cannot yet tell a leaked object from a live one — that needs a walk of the
+  whole reference graph, planned as a layered consistency check.
 - **Restoring on a device is line by line.** The shell has no flow control, so
   import lines are sent one at a time, each after the previous reply.
 - **Planned next**: building an image from a description (for factory

@@ -45,7 +45,8 @@ def objects() -> dict[int, bytes]:
     objs = fx.objects()
     roots = entries(objs[1])
     roots.update({key('HALF'): 110, key('SHAR'): 120, key('OLDK'): 130,
-                  key('DUPL'): 140, key('SELF'): 150, RAW_KEY: 160})
+                  key('DUPL'): 140, key('SELF'): 150, RAW_KEY: 160,
+                  key('MANY'): 170, key('OWNL'): 57})
     objs.update({
         1: fx.rreg(list(roots.items())),
 
@@ -73,6 +74,12 @@ def objects() -> dict[int, bytes]:
 
         # An application that has no container yet.
         160: fx.superblock(1, {}),
+
+        # One with many. While it was taken for the one application this tool
+        # used to know, which had two tables, no other could be deleted.
+        170: fx.superblock(2, {t: (170 + t, 0, 1) for t in range(1, 10)},
+                           {3: 5, 4: 1, 5: 9}),
+        **{170 + t: fx.kvhash_dir(2, 1, [0, 0]) for t in range(1, 10)},
     })
     return objs
 
@@ -101,7 +108,8 @@ def test_list(store: Shell):
     lines = store.exec_command('diag app list')
     text = '\n'.join(lines)
     apps, _, others = text.partition('not by the recommended superblock')
-    for row in (r"'PADB'/0x00000000 persondb +30 +2 +2\b",
+    for row in (r"'SENS'/0x00000000 +30 +2 +2\b",
+                r"'MANY'/0x00000000 +170 +2 +9\b",
                 r"'APPX'/0x00000001 +80 +7 +3\b",
                 r"'HALF'/0x00000000 +110 +2 +3\b",
                 r'0x0102030400000005 +160 +1 +0\b'):
@@ -109,8 +117,10 @@ def test_list(store: Shell):
     for row in (r"'KVDB'/0x[0-9a-f]{8} kvdb +10 +kvdb",
                 r"'BFS1'/0x00000000 blobfs +20 +blobfs",
                 r"'LOGR'/0x00000001 +40 +logring",
+                r"'OWNL'/0x00000000 +57 +cbor",
                 r"'XXXX'/0x00000007 +99 +\(unbound\)"):
         assert re.search(row, others), (row, text)
+    assert 'incomplete' not in text, text
 
 
 def test_show(store: Shell):
@@ -123,7 +133,7 @@ def test_show(store: Shell):
         assert re.search(r'5 +preserve +2 +86 +logring +chain', text), text
         assert re.search(r'9 +derived +1 +90 +kvhash +v3', text), text
 
-    text = '\n'.join(store.exec_command('diag app show PADB'))
+    text = '\n'.join(store.exec_command('diag app show SENS'))
     assert re.search(r'1 +required +1 +31 +kvhash +v3.*depth=2', text), text
     assert re.search(r'2 +required +1 +32 +kvhash +v3', text), text
 
@@ -134,17 +144,19 @@ def test_show(store: Shell):
 
 @pytest.mark.parametrize('cmd,why', [
     ('diag app show NONE', 'not in the root registry'),
-    ('diag app show PADB/1', 'not in the root registry'),
-    ('diag app show PADBX', 'not a number'),
-    ('diag app show PAD/1', 'not a registry key'),
+    ('diag app show SENS/1', 'not in the root registry'),
+    ('diag app show SENSX', 'not a number'),
+    ('diag app show SEN/1', 'not a registry key'),
     (f'diag app show {KVDB_CFG}', 'not an application'),
     ('diag app show XXXX/7', 'registered but not bound'),
     ('diag app delete NONE yes', 'not in the root registry'),
-    ('diag app delete PADB no', 'usage:'),
+    ('diag app delete SENS no', 'usage:'),
     # Structures of the libraries, not applications of this kind.
     (f'diag app delete {KVDB_CFG} yes', 'not an application'),
     ('diag app delete BFS1 yes', 'not an application'),
     ('diag app delete LOGR/1 yes', 'not an application'),
+    # An application, but its superblock has a layout of its own.
+    ('diag app delete OWNL yes', 'not an application'),
     # Applications that own something that cannot, or must not, go.
     ('diag app delete SHAR yes', "container 11 also belongs to 'KVDB'"),
     ('diag app delete OLDK yes', '52 is not a container this build'),
@@ -159,7 +171,7 @@ def test_refused(store: Shell, cmd: str, why: str):
 
 def test_refused_and_unconfirmed_write_nothing(store: Shell):
     # Runs after test_refused, on the same store.
-    for name in ('APPX/1', 'PADB', 'HALF', 'XXXX/7'):
+    for name in ('APPX/1', 'SENS', 'HALF', 'XXXX/7'):
         lines = store.exec_command(f'diag app delete {name}')
         assert has(lines, f'run `diag app delete {name} yes`'), lines
     assert diag_store.dump(store) == objects()
@@ -169,12 +181,13 @@ def test_refused_and_unconfirmed_write_nothing(store: Shell):
     # The spilled key and value, the evicted log entry: all of it.
     ('APPX/1', key('APPX', 1), {80, 81, 82, 83, 84, 85, 79, 86, 87, 88, 90}),
     # A two-level map.
-    ('PADB', key('PADB'), {30, 31, 32, 33, 34, 35}),
+    ('SENS', key('SENS'), {30, 31, 32, 33, 34, 35}),
     # What an interrupted delete left.
     ('HALF', key('HALF'), {110, 111, 112, 115, 116}),
     # Interrupted one step later: only the entry is left.
     ('XXXX/7', key('XXXX', 7), set()),
     ('0x0102030400000005', RAW_KEY, {160}),
+    ('MANY', key('MANY'), set(range(170, 180))),
 ])
 def test_delete(store: Shell, name: str, registered: int, gone: set[int]):
     before = diag_store.dump(store)
@@ -194,7 +207,7 @@ def test_deleted_after_a_remount(store: Shell):
     assert diag_store.dump(store) == before
     lines = store.exec_command('diag app list')
     assert has(lines, "'SHAR'") and has(lines, "'KVDB'"), lines
-    assert not has(lines, "'PADB'") and not has(lines, "'APPX'"), lines
+    assert not has(lines, "'SENS'") and not has(lines, "'APPX'"), lines
 
 
 def test_no_registry(store: Shell):

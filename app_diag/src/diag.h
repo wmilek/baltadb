@@ -34,7 +34,6 @@ enum diag_type {
 	DIAG_T_RREG,          /**< root registry (id 1)                       */
 	DIAG_T_KVDB_META,     /**< kvdb instance meta                         */
 	DIAG_T_BLOBFS_META,   /**< blobfs file-system meta                    */
-	DIAG_T_PADB_SB,       /**< app_cbor_persondb superblock (CBOR)        */
 	DIAG_T_APP_SB,        /**< an application's superblock, in the layout
 			       *   doc/application_model.md §2.1 recommends  */
 	DIAG_T_KVHASH_DIR,    /**< kvhash directory (map root or sub-map)     */
@@ -119,12 +118,16 @@ void diag_decode(const struct shell *sh, uint64_t id,
 struct diag_ref {
 	uint64_t id;
 	const char *label;  /**< static: what the field is ("struct_root") */
+	uint64_t num;       /**< which one, where there are several: the
+			     *   table's id; else DIAG_REF_ONLY            */
 };
+
+#define DIAG_REF_ONLY UINT64_MAX
 
 /**
  * @brief The ids a structure head references, as far as one blob tells:
- *        a kvdb meta's map, a blobfs meta's root directory, a persondb
- *        superblock's tables, a logring root's head. A kvhash directory's
+ *        a kvdb meta's map, a blobfs meta's root directory, an
+ *        application superblock's tables, a logring root's head. A kvhash directory's
  *        children are not listed here (they can be hundreds); `diag show`
  *        prints them.
  *
@@ -256,8 +259,9 @@ int diag_read_obj(uint64_t id, size_t *size, size_t *n);
 void diag_print_obj(const struct shell *sh, const char *prefix, uint64_t id,
 		    struct diag_class *c, size_t *size, size_t *n);
 
-/** A registry key as `'PADB'/0x00000000 persondb`, or as one number when
- *  its FourCC does not print. `diag app` takes either back. */
+/** A registry key as `'SENS'/0x00000000`, or as one number when its FourCC
+ *  does not print; `diag app` takes either back. The keys of BaltaDB's own
+ *  libraries are followed by a name: `'BFS1'/0x00000000 blobfs`. */
 void diag_key_text(uint64_t key, char *out, size_t sz);
 
 /** Longest diag_key_text(), NUL included. */
@@ -268,6 +272,7 @@ struct diag_hint {
 	uint64_t id;
 	uint64_t key;       /**< registry key it is reached through      */
 	uint64_t parent;    /**< the root it hangs off; 0 for a root     */
+	uint64_t num;       /**< which @ref label, as in struct diag_ref  */
 	const char *label;  /**< field in the parent                     */
 	bool seen;
 };

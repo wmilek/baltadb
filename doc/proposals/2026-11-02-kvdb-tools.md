@@ -183,18 +183,22 @@ no later step changes what an earlier one does.
 enumerates the live objects (the inspect API, as export does), reads each with
 `blob_db_read()`, and names it from its bytes: the magic and length checks of
 the root registry, kvdb meta, blobfs meta, kvhash directory and logring root,
-the CBOR shape of the persondb superblock, and, for types without a magic, the
-layout of a kvhash bucket or a logring entry. `diag roots` walks the registry
-one level down; `diag show` decodes one object and lists every id it names.
+and, for types without a magic, the layout of an application superblock, a
+kvhash bucket or a logring entry. `diag roots` walks the registry one level
+down; `diag show` decodes one object and lists every id it names.
 
 The formats are a copy, in `diag_decode.c`, kept in the app so that the
 libraries carry no diagnostic code. The copy holds every layout earlier
 firmware wrote as well: a one-level kvhash, the inline logring ring, three
-blobfs metas, the persondb superblock v1. That is what an image from the field
-needs. It is the second implementation of the formats §1.1 left out, limited
-to what naming and printing need. Nothing acts on its verdicts alone (§3.2).
-Reachability (§1.5) still needs the per-container walkers, and should not be
-built on this copy: a stale copy would report live objects as leaked.
+blobfs metas. That is what an image from the field needs. It is the second
+implementation of the formats §1.1 left out, limited to what naming and
+printing need. Nothing acts on its verdicts alone (§3.2). Reachability (§1.5)
+still needs the per-container walkers, and should not be built on this copy: a
+stale copy would report live objects as leaked.
+
+The copy holds no application's own format. An earlier version decoded the
+persondb superblock, and could take another application's for one: a version 2
+and three numbers of its own were enough.
 
 Built against images written by the libraries themselves (kvdb, blobfs,
 logring and a 200-person `app_cbor_persondb` store), every object came out
@@ -207,7 +211,9 @@ bytes on the DK and 68 on `native_sim`.
 `diag app list` · `show` · `delete` work on any application whose superblock
 has the layout `doc/application_model.md` §2.1 recommends. The directory in it
 says which containers the application owns, so this needs neither the
-per-container walkers of §1.5 nor any knowledge of the application.
+per-container walkers of §1.5 nor any knowledge of the application. That is the
+point: the tool is for applications developed in other repositories, and
+`app_cbor_persondb` gets no treatment they do not.
 
 `delete` is the first command here that acts on a structure. The formats copied
 into `diag_decode.c` only choose which library to ask: `kvhash` or `logring`

@@ -34,6 +34,9 @@
  * of a superblock, or the few fields of any other head. */
 #define REFS_MAX  MAX(8, CONFIG_APP_DIAG_TABLES_MAX)
 
+/* Longest label_text(): a label of up to 11 characters, a 64-bit number. */
+#define LABEL_TEXT_MAX 33
+
 uint8_t __aligned(4) diag_buf[CONFIG_APP_DIAG_BUF_SIZE];
 
 /* The labels the scan prints, the roots it checks are bound, and the
@@ -94,7 +97,7 @@ int diag_read_obj(uint64_t id, size_t *size, size_t *n)
 /* ---- hints ----------------------------------------------------------- */
 
 static void hint_add(uint64_t id, uint64_t key, uint64_t parent,
-		     const char *label)
+		     const char *label, uint64_t num)
 {
 	if (diag_hints.n == ARRAY_SIZE(diag_hints.h)) {
 		diag_hints.more = true;
@@ -102,13 +105,14 @@ static void hint_add(uint64_t id, uint64_t key, uint64_t parent,
 	}
 	diag_hints.h[diag_hints.n++] = (struct diag_hint){
 		.id = id, .key = key, .parent = parent, .label = label,
+		.num = num,
 	};
 }
 
 static void hint_root(uint64_t key, uint64_t root, void *user)
 {
 	ARG_UNUSED(user);
-	hint_add(root, key, 0, NULL);
+	hint_add(root, key, 0, NULL, DIAG_REF_ONLY);
 }
 
 int diag_hints_load(void)
@@ -148,7 +152,8 @@ int diag_hints_load(void)
 
 		diag_hints.more = diag_hints.more || more;
 		for (int j = 0; j < k; j++) {
-			hint_add(refs[j].id, root.key, root.id, refs[j].label);
+			hint_add(refs[j].id, root.key, root.id, refs[j].label,
+				 refs[j].num);
 		}
 	}
 	return 0;
@@ -181,9 +186,21 @@ void diag_key_text(uint64_t key, char *out, size_t sz)
 		 name ? " " : "", name ? name : "");
 }
 
+/* `head`, or `table 5` for a field there are several of. */
+static const char *label_text(const char *label, uint64_t num, char *out,
+			      size_t sz)
+{
+	if (num == DIAG_REF_ONLY) {
+		return label;
+	}
+	snprintk(out, sz, "%s %llu", label, (unsigned long long)num);
+	return out;
+}
+
 static void hint_text(const struct diag_hint *h, char *out, size_t sz)
 {
 	char key[DIAG_KEY_TEXT_MAX];
+	char label[LABEL_TEXT_MAX];
 
 	if (!h) {
 		out[0] = '\0';
@@ -192,7 +209,7 @@ static void hint_text(const struct diag_hint *h, char *out, size_t sz)
 	diag_key_text(h->key, key, sizeof(key));
 	if (h->parent) {
 		snprintk(out, sz, "  <- %llu.%s", (unsigned long long)h->parent,
-			 h->label);
+			 label_text(h->label, h->num, label, sizeof(label)));
 	} else {
 		snprintk(out, sz, "  <- rootreg %s", key);
 	}
@@ -266,8 +283,7 @@ static void scan_one(struct scan *s, uint64_t id)
 	const bool head = !c.shape && c.type != DIAG_T_UNKNOWN &&
 			  c.type != DIAG_T_EMPTY;
 
-	if (s->all || head || h || c.suspect || c.type == DIAG_T_PADB_SB ||
-	    c.type == DIAG_T_APP_SB) {
+	if (s->all || head || h || c.suspect || c.type == DIAG_T_APP_SB) {
 		if (s->printed++ == 0) {
 			shell_print(s->sh, "%-6s %-8s %-19s %6s  %s", "id",
 				    "type", "variant", "len", "fields");
@@ -420,10 +436,12 @@ static int cmd_roots(const struct shell *sh, size_t argc, char **argv)
 					ARRAY_SIZE(refs), NULL);
 
 		for (int j = 0; j < k; j++) {
-			char prefix[32];
+			char prefix[LABEL_TEXT_MAX + 8];
+			char label[LABEL_TEXT_MAX];
 
-			snprintk(prefix, sizeof(prefix), "    %-12s",
-				 refs[j].label);
+			snprintk(prefix, sizeof(prefix), "    %-11s ",
+				 label_text(refs[j].label, refs[j].num, label,
+					    sizeof(label)));
 			diag_print_obj(sh, prefix, refs[j].id, &c, &size, &n);
 		}
 	}
@@ -479,7 +497,11 @@ static int cmd_show(const struct shell *sh, size_t argc, char **argv)
 
 	for (int i = 0; i < k; i++) {
 		if (!blob_db_exists(refs[i].id)) {
-			shell_print(sh, "  %s %llu is not bound", refs[i].label,
+			char label[LABEL_TEXT_MAX];
+
+			shell_print(sh, "  %s -> %llu is not bound",
+				    label_text(refs[i].label, refs[i].num,
+					       label, sizeof(label)),
 				    (unsigned long long)refs[i].id);
 		}
 	}
@@ -501,9 +523,8 @@ static int cmd_formats(const struct shell *sh, size_t argc, char **argv)
 			shell_print(sh, "%-9s   %s", "", ti->variant[v]);
 		}
 	}
-	shell_print(sh, "Types without a magic (kvbucket, logentry, cbor, "
-		    "persondb and superblk) are guessed from their layout: "
-		    "[shape].");
+	shell_print(sh, "Types without a magic (kvbucket, logentry, cbor "
+		    "and superblk) are guessed from their layout: [shape].");
 	return 0;
 }
 
@@ -514,7 +535,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(sub_diag_app,
 		      diag_cmd_app_list, 1, 0),
 	SHELL_CMD_ARG(show, NULL,
 		      "<app> the containers one application owns; <app> is a "
-		      "registry key: PADB, PADB/1 or a 64-bit number",
+		      "registry key: SENS, SENS/1 or a 64-bit number",
 		      diag_cmd_app_show, 2, 0),
 	SHELL_COND_CMD_ARG(CONFIG_APP_DIAG_APP_DELETE, delete, NULL,
 			   "<app> [yes] destroy an application's containers, "

@@ -53,7 +53,7 @@ config APP_DIAG_STRUCT
 	depends on SHELL && BLOB_DB_INSPECT
 	help
 	  Add a `diag` shell group that names what each live object is: the
-	  root registry, kvdb and blobfs metas, the persondb superblock,
+	  root registry, kvdb and blobfs metas, application superblocks,
 	  kvhash directories and buckets, logring roots and entries. `scan`
 	  classifies every object and counts them by type, `roots` walks the
 	  root registry one level down, `show` decodes one object, `app list`
@@ -108,7 +108,7 @@ config APP_DIAG_HINTS_MAX
 	  at, with where they are referenced from, and lists those that name
 	  no object. `diag app delete` checks that no other registry entry
 	  reaches what it is about to delete, and refuses when there are more
-	  references than fit. This many do; 32 bytes each.
+	  references than fit. This many do; 40 bytes each.
 
 config APP_DIAG_TABLES_MAX
 	int "Tables diag reads from one application superblock"

@@ -42,7 +42,7 @@
  * size, nor in diag_buf, which every container looked at overwrites. */
 static struct diag_sb g_app;
 
-/* <app>: a FourCC with an optional instance (PADB, PADB/1, and 'PADB'/0x1 as
+/* <app>: a FourCC with an optional instance (SENS, SENS/1, and 'SENS'/0x1 as
  * the listing prints it: the shell takes the quotes off), or the whole key as
  * one number. Four characters are always a FourCC. */
 static int parse_key(const struct shell *sh, const char *s, uint64_t *key)
@@ -429,8 +429,8 @@ static int container_destroy(uint8_t kind, uint64_t root)
 /*
  * The required tables first: the application has to know those, so it is
  * their absence it can notice if power is cut and it opens the store before
- * the delete is repeated (persondb_open() answers -EINPROGRESS). A class
- * newer than this tool counts as required, as it does everywhere.
+ * the delete is repeated. A class newer than this tool counts as required,
+ * as it does everywhere.
  */
 static int tables_destroy(const struct shell *sh)
 {
