@@ -56,6 +56,65 @@ sitemap_excludes = ['search.html', 'genindex.html']
 # so the build also publishes the same page list as sitemap-docs.xml (an
 # identical copy) and sitemap.txt (one URL per line). Each is submitted in
 # Search Console separately; drop the ones that turn out not to be needed.
+#
+# Each page in sitemap.xml also gets a <lastmod>, so crawlers fetch again
+# only what changed: the date of the last commit on main's first-parent line
+# that changed the page's source, i.e. when the change reached the site.
+# (sphinx-last-updated-by-git is not used: it reads `git log -m`, which
+# credits a merge commit with everything merged in, so with merge-commit PRs
+# a page is dated by an unrelated merge.) It needs the history: the docs
+# workflow checks out with fetch-depth 0. A shallow clone gets no dates.
+
+
+def _git_lastmod(srcdir, source):
+    import os
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            ['git', 'log', '-1', '--first-parent', '--format=%cd',
+             '--date=format-local:%Y-%m-%dT%H:%M:%SZ', '--', source],
+            cwd=srcdir, capture_output=True, text=True, check=True,
+            env={**os.environ, 'TZ': 'UTC'}).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return out.strip() or None
+
+
+def _is_shallow(srcdir):
+    import subprocess
+
+    try:
+        out = subprocess.run(['git', 'rev-parse', '--is-shallow-repository'],
+                             cwd=srcdir, capture_output=True, text=True,
+                             check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return True
+    return out.strip() != 'false'
+
+
+def _add_lastmod(app, sitemap):
+    import xml.etree.ElementTree as ET
+    from sphinx.util import logging
+
+    log = logging.getLogger(__name__)
+    if _is_shallow(app.srcdir):
+        log.info('sitemap: shallow or no git clone, no <lastmod> dates')
+        return
+
+    ns = 'http://www.sitemaps.org/schemas/sitemap/0.9'
+    ET.register_namespace('', ns)
+    base = app.config.html_baseurl
+    source = {base + app.builder.get_target_uri(d): app.env.doc2path(d)
+              for d in app.env.found_docs}
+
+    tree = ET.parse(sitemap)
+    for url in tree.getroot().findall(f'{{{ns}}}url'):
+        loc = url.find(f'{{{ns}}}loc').text.strip()
+        date = source.get(loc) and _git_lastmod(app.srcdir, source[loc])
+        if date:
+            ET.SubElement(url, f'{{{ns}}}lastmod').text = date
+    tree.write(sitemap, encoding='utf-8', xml_declaration=True)
 
 
 def _publish_sitemap_variants(app, exception):
@@ -71,6 +130,7 @@ def _publish_sitemap_variants(app, exception):
     if not sitemap.exists():
         return
 
+    _add_lastmod(app, sitemap)
     shutil.copyfile(sitemap, outdir / 'sitemap-docs.xml')
 
     ns = {'s': 'http://www.sitemaps.org/schemas/sitemap/0.9'}

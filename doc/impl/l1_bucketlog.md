@@ -740,7 +740,8 @@ slot whose CRC failed and what follows it in the resident walk) and *free* is
 the erased remainder. A bucket without a valid header counts as entirely free:
 the next write formats it.
 
-`CONFIG_BLOB_DB_SHELL` puts a read-only `blob_db` command group over both:
+`CONFIG_BLOB_DB_SHELL` puts a `blob_db` command group over both. Only
+`maintain` with a budget writes:
 
 ```
 blob_db info                      geometry, format, master, id counter
@@ -750,8 +751,19 @@ blob_db buckets [first [count]]   per-bucket table (never-used buckets skipped)
 blob_db bucket <bid>              every slot of one bucket, oldest first
 blob_db id <id>                   its bucket, size, and its slot history
 blob_db dump <id> [max_bytes]     hex dump of the payload
+blob_db export [id [off len]]     live objects as checksummed text lines
+blob_db maintain [budget]         report pending maintenance; with a budget,
+                                  run that many steps (WRITES: erases)
 blob_db iostats [reset]           flash I/O counters (CONFIG_BLOB_DB_IOSTATS)
 ```
+
+`CONFIG_BLOB_DB_SHELL_ADMIN` adds the commands that change the store:
+`mount`, `unmount`, `format yes` and `import`. A product that enables the
+group while it holds container handles leaves it off. The diagnostics
+firmware enables both: [`doc/tools/app_diag.md`](../tools/app_diag.md)
+introduces it, its [README](https://github.com/wmilek/baltadb/blob/main/app_diag/README.md) lists every command, and
+[`doc/tools/blob_db_export.md`](../tools/blob_db_export.md) describes the
+export / import format.
 
 These are diagnostics on the implementation, not part of the contract (P6).
 Like the rest of the API, each call takes the blob_db lock, so the shell may
