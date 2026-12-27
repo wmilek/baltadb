@@ -2,7 +2,8 @@
 
 A firmware for looking inside a BaltaDB store: what the partition holds, which
 objects are live, what structure each one is, and whether the store mounts. It
-is also how a store's content is taken off a device, examined and put back.
+lists the applications installed in a store and can delete one, and it is how a
+store's content is taken off a device, examined and put back.
 
 This README is the complete reference: every command, every workflow, the
 limits. For an introduction to what kinds of diagnostics it makes possible,
@@ -56,7 +57,7 @@ L3 the interfaces and an application's own data model.
 |---|---|---|---|
 | **L0 — the partition** | every byte of the storage partition: UBI or the raw layout, live data, garbage, the master sectors | read the partition range with a debug probe (`flash read` on the shell is the slow fallback) | byte-exact post-mortem: the image opens unchanged in the `native_sim` build, which can then mount it, inspect it or export it. Only a build with the same geometry and format reads it |
 | **L1 — the objects** | every live `blob_db` object with its id, and `next_id`: no layout, no garbage | `blob_db export`, collected by the host script | moving content: checked line by line, unpacked into files, edited, and restored with every id kept, into another geometry, the other back end or a later format |
-| **L1½–L3 — the structures** | what the objects mean: the root registry, kvdb and blobfs stores, persondb, hash maps and their buckets, logs and their entries | `diag roots`, `diag scan`, `diag show <id>` | reading the data as the application sees it, and spotting a structure that is unbound, suspect or written by older firmware. A decoded view: it is read, not restored |
+| **L1½–L3 — the structures** | what the objects mean: the root registry, kvdb and blobfs stores, application superblocks, hash maps and their buckets, logs and their entries | `diag roots`, `diag scan`, `diag show <id>` | reading the data as the application sees it, and spotting a structure that is unbound, suspect or written by older firmware. A decoded view: it is read, not restored |
 
 ## Commands
 
@@ -100,7 +101,7 @@ The line format, the replies and the limits are in
 ### `diag`: recognise the structures
 
 From `app_diag/src/diag_*.c` (`CONFIG_APP_DIAG_STRUCT`). `blob_db` stores ids
-and bytes; `diag` tells from the bytes what each object is. All of them only
+and bytes; `diag` tells from the bytes what each object is. All of these only
 read.
 
 | Command | What it does |
@@ -111,6 +112,49 @@ read.
 | `diag show <id>` | one object decoded in full, every id it references included |
 | `diag show <id> <type>` | the object decoded as `<type>`, whatever it looks like: a bucket or a log entry carries no magic |
 | `diag formats` | the types, and the past variants of each, that this build knows; needs no mount |
+
+### `diag app`: the installed applications
+
+From `app_diag/src/diag_apps.c` (`CONFIG_APP_DIAG_STRUCT`; `delete` also needs
+`CONFIG_APP_DIAG_APP_DELETE`, on by default). They work on every application,
+from this repository or any other, that registers one superblock in the
+[recommended layout](../doc/application_model.md#21-the-table-directory).
+Nothing has to be added here for a new one.
+
+| Command | What it does | Writes |
+|---|---|---|
+| `diag app list` | the applications: registry key, superblock id, version, number of containers; then the registry entries that are something else | no |
+| `diag app show <app>` | the L2 containers of one application: table id, class, schema, and what is at each root | no |
+| `diag app delete <app>` | checks that the application can be deleted | no |
+| `diag app delete <app> yes` | destroys its containers, then deletes the superblock and the registry entry | **deletes the application** |
+
+`<app>` is the registry key: `SENS` (instance 0), `SENS/1`, the form the
+listing prints (`'SENS'/0x00000000`), or the whole 64-bit key as a number.
+
+```
+kvdb:~$ diag app list
+application                  superblock version containers
+'SENS'/0x00000000            30         2       2
+'APPX'/0x00000001            80         7       3
+
+registered, but not by the recommended superblock:
+'BFS1'/0x00000000 blobfs     20     blobfs   v2 dirs (2026-10)       66  dir_root=21
+kvdb:~$ diag app show APPX/1
+'APPX'/0x00000001: superblock 80, version 7, 3 containers
+table   class     schema  id     type     variant                len  fields
+1       required  1       81     kvhash   v3 spill (2026-10)      32  n=3 depth=1 bound=2
+5       preserve  2       86     logring  chain v1 (2026-10)      56  epoch=00001234 count=2 head=87
+9       derived   1       90     kvhash   v3 spill (2026-10)      24  n=2 depth=1 bound=0
+kvdb:~$ diag app delete APPX/1 yes
+...
+table 1: container 81 destroyed
+table 5: container 86 destroyed
+table 9: container 90 destroyed
+deleted 'APPX'/0x00000001
+```
+
+What it refuses, and what a power cut leaves, is in
+[the reference](#deleting-an-application).
 
 ### Zephyr commands included
 
@@ -326,6 +370,14 @@ by firmware with the same:
 Pass any of these as `-D` options to match another firmware. A mismatch is
 refused at mount, without writing.
 
+The partition is part of it: for firmware that lays its store out differently,
+in this repository or another, build for the same board and add that firmware's
+partition with `-DEXTRA_DTC_OVERLAY_FILE=<overlay>`. The overlay removes
+`&storage_partition` and defines it again.
+
+With 16 KB payloads the nRF54L15-DK build fills about 94 % of the RAM; 76 %
+with `-DCONFIG_APP_DIAG_APP_DELETE=n`.
+
 ## Reference
 
 ### What `diag` recognises
@@ -338,12 +390,12 @@ decoded as well:
 | `rootreg` | `RREG` | v1 |
 | `kvdb` | `KVDB`, 32 bytes | v1 |
 | `blobfs` | `BFS1` | v1 bare (16 B, 2026-08) · v1 with rename intent (2026-09) · v2 directories (2026-10); packed since 2026-11, padded to the writer's u64 alignment (4 or 8) before |
-| `persondb` | CBOR map, key 1 = version | v1 people shards (2026-08) · v2 table directory (2026-10) |
+| `superblk` | CBOR map with a version and a table directory ([layout](../doc/application_model.md#21-the-table-directory)) | any application's |
 | `kvhash` | `KVHA`, or `KVHD` mid-destroy | v1 one level (2026-07) · v2 depth (2026-08) · v3 spill (2026-10) |
 | `logring` | `CLOG` | ring v1, the whole log inline (2026-07) · chain v1 root (2026-10) |
 | `kvbucket` | layout only | kvhash bucket, inline or spilled entries; blobfs dirents and CBOR values shown as such |
 | `logentry` | layout only | logring chain entry |
-| `cbor` | one well-formed CBOR array or map | e.g. a spilled persondb record |
+| `cbor` | one well-formed CBOR array or map | e.g. a spilled record, or a superblock in a layout of its own |
 
 Each verdict is a guess from bytes. A magic whose length checks agree is a
 strong one; a type without a magic is marked `[shape]`, and a magic whose other
@@ -351,21 +403,74 @@ fields disagree is marked `[suspect: ...]`. A file body or a spilled value can
 hold any bytes, another structure's magic included; spilled keys and values and
 file bodies have no layout to recognise and count as `unknown`.
 
+These are the formats of BaltaDB's own libraries and the one layout recommended
+to applications. No application's own format is among them, the example ones in
+this repository included, so `diag` shows every application alike: its registry
+key, the version and tables in its superblock, and the superblock's other fields
+as raw CBOR.
+
 `scan` and `roots` report a registered root, or a field of one, that names no
 object as `unbound`. That is normal for a structure created lazily, or one a
 crash interrupted before its first bind. Telling a leaked object from a live
 one needs the whole reference graph, which is step 4 of the
 [tools plan](../doc/proposals/2026-11-02-kvdb-tools.md).
 
-The commands use only `blob_db_size()`, `blob_db_read()` and the inspect API.
+Apart from `diag app delete`, the commands use only `blob_db_size()`,
+`blob_db_read()` and the inspect API.
 An object is read into one buffer of `CONFIG_APP_DIAG_BUF_SIZE` bytes (default:
 one payload); a larger one is judged by its first bytes.
 
 The formats are copied into `src/diag_decode.c`, with the commit each layout
 comes from; the libraries carry no diagnostic code. When a library changes a
-format, add the new variant there and keep the old one.
+format, add the new variant there and keep the old one. Do not add an
+application's format, or a name for its registry key: what a tool should know
+about an application belongs in the recommended superblock.
 `pytest/diag_fixtures.py` builds an object of each, which `app.diag.structs`
 imports and checks.
+
+### Deleting an application
+
+**What is refused.** The whole application is checked before anything is
+released, and one container that cannot go keeps all of them:
+
+- the registry entry is not a recommended superblock: a `kvdb` instance,
+  blobfs, a container registered on its own, an application whose superblock
+  has a layout of its own;
+- a table names something other than a kvhash map or a logring chain, such as a
+  container type of the application's own, or a format today's libraries do not
+  read (a kvhash v1 map, an inline logring);
+- a container, or the superblock itself, is also reached from another registry
+  entry, or is listed twice;
+- the store references more than this build tracks, in any application:
+  `CONFIG_APP_DIAG_TABLES_MAX` containers in one (default 32),
+  `CONFIG_APP_DIAG_HINTS_MAX` references in all (default 64). It could not
+  tell whether a container is shared.
+
+The formats this tool carries only pick the library. The library then has to
+accept the root, and its own `destroy` does the releasing.
+
+**Power cuts.** The containers go first, then the superblock, then the registry
+entry. A delete that was cut short is finished by running it again, and
+`diag app show` tells what is left. A log is emptied (`logring_reset()`) before
+it is destroyed: `logring_destroy()` alone deletes the root before the entries,
+and a cut in between would leave entries that nothing names any more. That can
+still happen to a log with an entry the library cannot read; `delete` says so.
+
+An entry whose superblock is not bound is what the last step would leave, or an
+application whose first build was interrupted. `delete` removes the entry. The
+containers of such a half-built application, if it made any, are named nowhere
+and stay in the store.
+
+**What it cannot see.** The directory is taken at its word. A container whose
+root id is kept only as a value inside another container, or elsewhere in the
+superblock, is not found and its objects stay in the store. Nor can it tell
+what an application with a superblock layout of its own owns, so a container
+shared with such an application is not noticed.
+
+**Cost.** About 9 KB of flash on the nRF5340, and in RAM two payloads for
+kvhash and, above 8 KB payloads, a bigger shell stack.
+`-DCONFIG_APP_DIAG_APP_DELETE=n` builds a read-only `diag` without the
+container libraries.
 
 ### Logging
 
@@ -397,5 +502,13 @@ burst is not dropped.
 - `app.diag.structs`: `pytest/test_structs.py` imports an object in each
   format `diag` knows, current and past (`pytest/diag_fixtures.py`), and
   checks `scan`, `scan -a`, `roots` and `show`.
+- `app.diag.structs.readonly`: the same without `diag app delete`.
+- `app.diag.apps`: `pytest/test_apps.py` lists, shows and deletes applications,
+  one of them left half-deleted by a power cut, and tries each refusal. The
+  whole store is exported before and after: a delete removes the objects the
+  application owns and changes no other.
+- `app.diag.apps.limit_tables`, `app.diag.apps.limit_refs`:
+  `pytest/test_apps_limits.py` in builds that track less than the store
+  holds; they must say so and delete nothing.
 
 CI also builds the nRF5340-DK firmware.

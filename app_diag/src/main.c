@@ -9,7 +9,8 @@
  * recognises the structures in the store. This file says what was built, and
  * mounts the store only when CONFIG_APP_DIAG_MOUNT_AT_BOOT asks for it: by
  * default nothing writes the storage partition until a command typed at the
- * shell does (`blob_db mount`, `blob_db format yes`, `flash write`).
+ * shell does (`blob_db mount`, `blob_db format yes`, `diag app delete`,
+ * `flash write`).
  */
 
 #include <zephyr/kernel.h>

@@ -367,3 +367,35 @@ bool diag_cbor_skip(struct diag_cbor *c)
 	}
 	return true;
 }
+
+bool diag_cbor_pairs_begin(struct diag_cbor *c, struct diag_cbor_pairs *m)
+{
+	uint8_t major;
+
+	if (c->err || head(&c->p, c->end, &major, &m->left, &m->indef) < 0 ||
+	    major != 5) {
+		c->err = true;
+		return false;
+	}
+	return true;
+}
+
+bool diag_cbor_pairs_next(struct diag_cbor *c, struct diag_cbor_pairs *m)
+{
+	if (c->err) {
+		return false;
+	}
+	if (!m->indef) {
+		/* A count past the end of the data runs into c->err. */
+		return m->left != 0 && m->left--;
+	}
+	if (c->p >= c->end) {
+		c->err = true;
+		return false;
+	}
+	if (*c->p == CBOR_BREAK) {
+		c->p++;
+		return false;
+	}
+	return true;
+}

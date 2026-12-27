@@ -82,3 +82,51 @@ tests:
       pytest_dut_scope: module
       pytest_root:
         - "pytest/test_structs.py"
+
+  # `diag app`: the installed applications listed, shown and deleted. Every
+  # delete, and every refusal, is checked against an export of the whole store.
+  app.diag.apps:
+    platform_allow:
+      - native_sim
+    harness: pytest
+    harness_config:
+      pytest_dut_scope: module
+      pytest_root:
+        - "pytest/test_apps.py"
+
+  # Builds too small for the store in the test: `diag app delete` cannot see
+  # who owns what, and has to refuse.
+  app.diag.apps.limit_tables:
+    platform_allow:
+      - native_sim
+    extra_configs:
+      - CONFIG_APP_DIAG_TABLES_MAX=2
+    harness: pytest
+    harness_config:
+      pytest_dut_scope: module
+      pytest_root:
+        - "pytest/test_apps_limits.py"
+
+  app.diag.apps.limit_refs:
+    platform_allow:
+      - native_sim
+    extra_configs:
+      - CONFIG_APP_DIAG_HINTS_MAX=10
+    harness: pytest
+    harness_config:
+      pytest_dut_scope: module
+      pytest_root:
+        - "pytest/test_apps_limits.py"
+
+  # The read-only build: `diag app delete` is not there, nor are the container
+  # libraries it needs; the rest of `diag` is.
+  app.diag.structs.readonly:
+    platform_allow:
+      - native_sim
+    extra_configs:
+      - CONFIG_APP_DIAG_APP_DELETE=n
+    harness: pytest
+    harness_config:
+      pytest_dut_scope: module
+      pytest_root:
+        - "pytest/test_structs.py"

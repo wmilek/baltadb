@@ -172,7 +172,9 @@ int sensdb_event_add(const void *ev, size_t len)
 Every call returns 0 or a negative errno, and every `set` and `append` is
 durable and atomic when it returns. After a reboot, `sensdb_open()` finds the
 same data through one registry entry, in a few bounded reads. A real
-application also stores its superblock in a portable format such as CBOR, and
+application also stores its superblock in the
+[recommended CBOR layout](doc/application_model.md#21-the-table-directory),
+which lets the diagnostics firmware list the application and delete it, and
 handles a power cut during the first build; `app_cbor_persondb` does both, and
 [`doc/application_model.md`](doc/application_model.md) explains how to plan
 upgrades and downgrades.
