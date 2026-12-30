@@ -1,0 +1,44 @@
+common:
+  tags: [storage, blob_db, containers, ctxn]
+  platform_allow: native_sim
+tests:
+  # On UBI, the default backend here, and on the raw partition.
+  lib.containers.ctxn: {}
+  lib.containers.ctxn.flash_area:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+  # Nothing held back: every write goes into the blob_db transaction at once.
+  lib.containers.ctxn.no_buffer:
+    extra_configs:
+      - CONFIG_BLOB_CONTAINERS_TXN_BUF_SIZE=0
+  # Room for a few blobs only: most groups write some of theirs early.
+  lib.containers.ctxn.small_buffer:
+    extra_configs:
+      - CONFIG_BLOB_CONTAINERS_TXN_BUF_SIZE=256
+  lib.containers.ctxn.no_cache:
+    extra_configs:
+      - CONFIG_BLOB_CONTAINERS_TXN_CACHE=n
+  # Deltas and the read shortcuts: a group of one blob is a plain update, which
+  # may be a delta slot.
+  lib.containers.ctxn.delta:
+    extra_configs:
+      - CONFIG_BLOB_DB_BACKEND_FLASH_AREA=y
+      - CONFIG_BLOB_DB_LARGE_PAYLOADS=y
+      - CONFIG_BLOB_DB_DELTA=y
+      - CONFIG_BLOB_DB_DELTA_BASE=y
+      - CONFIG_BLOB_DB_SKIP_IDENTICAL=y
+      - CONFIG_BLOB_DB_FRESH_BIND_FAST=y
+      - CONFIG_BLOB_DB_READ_WINDOW=256
+      - CONFIG_BLOB_DB_WALK_CHUNK=512
+      - CONFIG_BLOB_CONTAINER_KVHASH_REPLACE_IN_PLACE=y
+      - CONFIG_BLOB_DB_SLOT_INDEX=y
+      - CONFIG_BLOB_DB_SLOT_INDEX_VERIFY=y
+      - CONFIG_ASSERT=y
+  # Keys and values in blobs of their own.
+  lib.containers.ctxn.spill:
+    extra_configs:
+      - CONFIG_BLOB_CONTAINER_KVHASH_KEY_INLINE_MAX=4
+      - CONFIG_BLOB_CONTAINER_KVHASH_VAL_INLINE_MAX=8
+  lib.containers.ctxn.protect_aead:
+    extra_configs:
+      - CONFIG_BLOB_DB_PROTECT_AEAD=y

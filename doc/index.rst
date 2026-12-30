@@ -43,6 +43,7 @@ instructions live in the repository ``README.md``.
    impl/l2_kvhash
    impl/l2_logring
    impl/l2_seq
+   impl/l2_ctxn
 
 .. toctree::
    :maxdepth: 1

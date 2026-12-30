@@ -12,6 +12,46 @@ config BLOB_CONTAINERS_INTENT
 
 	  NOT YET IMPLEMENTED — skeleton only.
 
+config BLOB_CONTAINERS_TXN
+	bool "Transactions over several containers (ctxn)"
+	depends on BLOB_DB_TXN
+	help
+	  ctxn_begin() and ctxn_commit(): any number of kvhash and logring calls,
+	  and updates of the application's own blobs, become one step with
+	  respect to a power cut. Writes wait in a RAM buffer until the commit,
+	  so a blob that several of the calls change is written once.
+
+	  Costs the buffer below, and on flash three master records for each
+	  group, except one whose only write is a single update held in the
+	  buffer. Outside a ctxn the containers behave as without this option.
+	  See doc/impl/l2_ctxn.md.
+
+if BLOB_CONTAINERS_TXN
+
+config BLOB_CONTAINERS_TXN_BUF_SIZE
+	int "Bytes of RAM that hold writes back until the commit"
+	default 4096
+	range 0 65536
+	help
+	  Each held blob takes its payload, rounded up to 8 bytes, and 16 more.
+	  When the buffer is full, the blob written longest ago goes to the flash
+	  early: the group stays atomic and only the saving gets smaller. 0
+	  holds nothing back.
+
+config BLOB_CONTAINERS_TXN_CACHE
+	bool "Also keep blobs that containers read"
+	default y
+	help
+	  A kvhash call reads one or two directories and a bucket. With this,
+	  copies of them stay in the free part of the buffer until the group
+	  ends, so the next call reads them from RAM. It never displaces a held
+	  write.
+
+module = BLOB_CONTAINERS_TXN
+module-str = BLOB_CONTAINERS_TXN
+source "subsys/logging/Kconfig.template.log_config"
+endif
+
 config BLOB_CONTAINER_LOGRING
 	bool "logring — bounded per-entry log container"
 	select ENTROPY_GENERATOR

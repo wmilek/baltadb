@@ -26,6 +26,7 @@
 #include <zephyr/toolchain.h>
 
 #include <app/lib/blob_db.h>
+#include <app/lib/containers/ctxn.h>
 #include <app/lib/containers/logring.h>
 
 LOG_MODULE_REGISTER(logring, CONFIG_BLOB_CONTAINER_LOGRING_LOG_LEVEL);
@@ -78,7 +79,7 @@ static int entry_read(uint64_t id, uint64_t *next_id,
 {
 	uint8_t buf[CONFIG_BLOB_DB_MAX_PAYLOAD_LEN];
 	size_t got;
-	int rc = blob_db_get(id, buf, sizeof(buf), &got);
+	int rc = ctxn_get(id, buf, sizeof(buf), &got);
 
 	if (rc < 0) {
 		return rc;
@@ -118,7 +119,7 @@ static int entry_write(uint64_t id, uint64_t next_id,
 	if (len) {
 		memcpy(buf + CLOG_ENTRY_HDR, rec, len);
 	}
-	return blob_db_update(id, buf, CLOG_ENTRY_HDR + len);
+	return ctxn_update(id, buf, CLOG_ENTRY_HDR + len);
 }
 
 /* ---- root I/O ---------------------------------------------------------- */
@@ -127,7 +128,7 @@ static int root_load(uint64_t root, struct clog_root *r)
 {
 	uint8_t buf[sizeof(struct clog_root)];
 	size_t got;
-	int rc = blob_db_get(root, buf, sizeof(buf), &got);
+	int rc = ctxn_get(root, buf, sizeof(buf), &got);
 
 	if (rc == -ENOMEM) {
 		return -ENOTSUP;   /* bigger than a clog_root → foreign payload */
@@ -160,7 +161,7 @@ static int root_write(logring_t *h, uint64_t evict_from, uint64_t evict_to)
 	r.head_id        = h->head_id;
 	r.evict_from     = evict_from;
 	r.evict_to       = evict_to;
-	return blob_db_update(h->root, &r, sizeof(r));
+	return ctxn_update(h->root, &r, sizeof(r));
 }
 
 /* ---- eviction ---------------------------------------------------------- */
@@ -189,7 +190,7 @@ static void run_delete(uint64_t from, uint64_t to)
 		cur = nxt;
 	}
 	for (int i = n - 1; i >= 0; i--) {
-		(void)blob_db_delete(run[i]);
+		(void)ctxn_delete(run[i]);
 	}
 }
 
@@ -282,12 +283,20 @@ int logring_create(const struct logring_cfg *cfg, uint64_t *out_root)
 	return 0;
 }
 
+/* The handle runs ahead of the root blob, so a transaction that was undone, or
+ * a mount, can leave it ahead of the whole flash: then build it anew. */
+static int handle_sync(logring_t *h)
+{
+	return h->undone == blob_db_txn_undone() ? 0 : logring_open(h->root, h);
+}
+
 int logring_open(uint64_t root, logring_t *h)
 {
 	if (root == 0 || !h) {
 		return -EINVAL;
 	}
 
+	const uint32_t undone = blob_db_txn_undone();
 	struct clog_root r;
 	int rc = root_load(root, &r);
 
@@ -337,16 +346,20 @@ int logring_open(uint64_t root, logring_t *h)
 	}
 
 	h->root = root;
+	h->undone = undone;
 	h->epoch = r.epoch;
 	h->capacity_bytes = r.capacity_bytes;
 	h->tail_id = tail;
 	h->next_free = next_free;
 	h->head_id = r.head_id;
-	h->since_ckpt = 0;
 
+	/* since_ckpt goes on from what the walk found. From 0, a log that is
+	 * opened again before each CLOG_K appends would never checkpoint, and so
+	 * never evict. */
 	if (r.head_id == 0) {
 		/* Empty, or a pre-first-checkpoint crash: the root's totals are
 		 * virgin and the waypoint (if bound) is an uncounted entry. */
+		h->since_ckpt = w_bound;
 		h->count = w_bound;
 		h->live_bytes = (uint32_t)w_bytes;
 		if (tail != 0) {
@@ -355,6 +368,7 @@ int logring_open(uint64_t root, logring_t *h)
 	} else {
 		/* The waypoint was the tail at the last checkpoint (already in
 		 * the root totals); add only the entries after it. */
+		h->since_ckpt = w_bound > 0 ? w_bound - 1 : 0;
 		h->count = r.count + (w_bound - 1);
 		h->live_bytes = r.live_bytes + (uint32_t)(w_bytes - first_len);
 	}
@@ -377,13 +391,25 @@ int logring_destroy(logring_t *h)
 	 * bounded leak a store-level GC reclaims later), but never bricks. */
 	struct clog_root r;
 	uint64_t evict_from = 0, evict_to = 0;
+	const bool synced = handle_sync(h) == 0;
+	int rc = root_load(h->root, &r);
 
-	if (root_load(h->root, &r) == 0) {
+	if (rc == 0) {
 		evict_from = r.evict_from;
 		evict_to = r.evict_to;
+	} else if (!synced) {
+		/* The handle is out of date and there is no log to bring it up
+		 * to date: its ids may belong to somebody else by now. */
+		return rc == -ENOENT ? 0 : rc;
+	}
+	if (!synced) {
+		/* A record that cannot be read. The log can still be removed,
+		 * from its oldest record up to that one. */
+		h->head_id = r.head_id ? r.head_id : r.waypoint_id;
+		h->next_free = 0;
 	}
 
-	int rc = blob_db_delete(h->root);   /* COMMIT: the log is now gone */
+	rc = ctxn_delete(h->root);   /* COMMIT: the log is now gone */
 
 	if (rc < 0 && rc != -ENOENT) {
 		/* Root still present and unremovable: do NOT touch the chain, or a
@@ -409,7 +435,7 @@ int logring_destroy(logring_t *h)
 		uint64_t del = cur;
 
 		cur = nxt;
-		(void)blob_db_delete(del);
+		(void)ctxn_delete(del);
 	}
 	return 0;
 }
@@ -425,6 +451,12 @@ int logring_append(logring_t *h, const void *rec, size_t len, uint64_t *out_id)
 		return -EMSGSIZE;
 	}
 
+	int rc = handle_sync(h);
+
+	if (rc < 0) {
+		return rc;
+	}
+
 	uint64_t r_id = h->next_free;
 	uint64_t r2 = blob_db_alloc_id();
 
@@ -432,11 +464,13 @@ int logring_append(logring_t *h, const void *rec, size_t len, uint64_t *out_id)
 		return -EIO;
 	}
 
-	int rc = entry_write(r_id, r2, rec, len);
+	rc = entry_write(r_id, r2, rec, len);
 
-	if (rc == -ENOSPC) {
+	if (rc == -ENOSPC && !blob_db_txn_active()) {
 		/* Hard backstop: free space by evicting, then retry the bind.
-		 * Loop until it fits or the log cannot shrink further. */
+		 * Loop until it fits or the log cannot shrink further. Not in a
+		 * transaction: there nothing is freed before the commit, and the
+		 * loop would empty the log for nothing. */
 		while (rc == -ENOSPC && h->head_id != 0 &&
 		       h->head_id != h->tail_id) {
 			int ec = checkpoint(h, true);
@@ -495,6 +529,12 @@ int logring_seek_newest(logring_t *h, logring_cursor *c)
 	if (!h || !c) {
 		return -EINVAL;
 	}
+
+	const int rc = handle_sync(h);
+
+	if (rc < 0) {
+		return rc;
+	}
 	c->pos = h->tail_id; /* 0 if empty → next() returns -ENOENT */
 	c->epoch = h->epoch;
 	return 0;
@@ -505,6 +545,12 @@ int logring_next(logring_t *h, logring_cursor *c, void *out, size_t out_sz,
 {
 	if (!h || !c || (!out && out_sz > 0)) {
 		return -EINVAL;
+	}
+
+	int rc = handle_sync(h);
+
+	if (rc < 0) {
+		return rc;
 	}
 	if (c->epoch != 0 && c->epoch != h->epoch) {
 		c->pos = 0;
@@ -520,7 +566,8 @@ int logring_next(logring_t *h, logring_cursor *c, void *out, size_t out_sz,
 
 	uint64_t nxt;
 	size_t len;
-	int rc = entry_read(start, &nxt, out, out_sz, &len);
+
+	rc = entry_read(start, &nxt, out, out_sz, &len);
 
 	if (rc == -ENOENT) {
 		if (start < h->next_free) {
@@ -570,6 +617,12 @@ int logring_stats(logring_t *h, struct logring_stats *out)
 	if (!h || !out) {
 		return -EINVAL;
 	}
+
+	const int rc = handle_sync(h);
+
+	if (rc < 0) {
+		return rc;
+	}
 	out->oldest_id = h->head_id;
 	out->newest_id = h->tail_id;
 	out->count = h->count;
@@ -583,6 +636,12 @@ int logring_reset(logring_t *h)
 		return -EINVAL;
 	}
 
+	int rc = handle_sync(h);
+
+	if (rc < 0) {
+		return rc;
+	}
+
 	/* Crash-safe, commit-before-cleanup. Draining the chain by deleting it
 	 * first and writing the root last would, on a power loss, leave the
 	 * committed root's head pointing at an already-deleted entry — bricking
@@ -592,8 +651,7 @@ int logring_reset(logring_t *h)
 	 * before deleting the run it detached, so a crash leaves a valid —
 	 * possibly non-empty — log, and rerunning reset finishes it. */
 	while (h->head_id != 0 && h->head_id != h->tail_id) {
-		int rc = checkpoint(h, true);
-
+		rc = checkpoint(h, true);
 		if (rc < 0) {
 			return rc;
 		}
@@ -616,7 +674,7 @@ int logring_reset(logring_t *h)
 	h->count = 0;
 	h->since_ckpt = 0;
 
-	int rc = root_write(h, old_tail, old_tail ? old_frontier : 0);   /* COMMIT */
+	rc = root_write(h, old_tail, old_tail ? old_frontier : 0);   /* COMMIT */
 
 	if (rc < 0) {
 		return rc;

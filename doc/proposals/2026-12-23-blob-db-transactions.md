@@ -2,7 +2,7 @@
 
 Status: **in progress** · 2026-12-23 · step 2 of §9, transactions in `blob_db`
 itself, is implemented behind `CONFIG_BLOB_DB_TXN` (default `n`) on top of
-PR #131; no container uses them yet
+PR #131; containers can take part in one through `ctxn`, see `doc/impl/l2_ctxn.md`
 · Target contract: `doc/layers/l1_blob_db.md` (§2, §4; **amends decision D6**, §5.6)
 · Target implementation design: `doc/impl/l1_bucketlog.md` (§3.1, §3.3, §5.1, §5.6, §6)
 · Builds on: PR #131 (protection on major 5), which should merge first (§5)
@@ -383,6 +383,8 @@ persondb picks the order in which every cut denies access (rule F5).
    a transaction and of its recovery, in all three protection modes, on both
    backends, and with the small test master log.
 3. kvhash, kvdb and blobfs. Remove blobfs' intent. Leak checks after every cut.
+   Drafted: kvhash and logring calls take part in a `ctxn`
+   (`doc/impl/l2_ctxn.md`), which an application opens around them.
 4. persondb: fix the card ownership bug first, then creation, assign, revoke,
    put and delete (§6.1). Close B8.
 5. Model container documents: transactions become the first pattern. Remove the

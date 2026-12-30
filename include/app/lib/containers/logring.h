@@ -73,6 +73,21 @@ extern "C" {
  * a full partition never wedges the log. A read position that has since been
  * evicted is reported `-ESTALE`.
  *
+ * @section logring_txn Transactions
+ *
+ * Inside a transaction (`ctxn_begin()` or `blob_db_txn_begin()`):
+ * - An append is durable, and the id and the cursor position it gives are
+ *   final, only once the outermost commit has returned 0. When the transaction
+ *   is undone the same id goes to the next record.
+ * - An open handle needs no care: after an undo or a mount the next call with
+ *   it reads the log's state again, from the last checkpoint on, and may finish
+ *   an eviction. That holds for every call, `logring_stats()` too, so none
+ *   belongs in a callback of `blob_db_iterate()`. A log that was created inside
+ *   is gone, and its handle answers `-ENOENT`.
+ * - The out-of-space backstop does not work, because deleting frees nothing
+ *   before the commit. After `-ENOSPC`, undo the transaction and append outside
+ *   one.
+ *
  * @section logring_concurrency Concurrency
  *
  * Single-threaded, inheriting blob_db's v1 contract: the caller serializes all
@@ -127,6 +142,7 @@ typedef struct logring {
 	uint32_t live_bytes;     /* soft byte accounting, hint */
 	uint32_t count;          /* soft live-entry count, hint */
 	uint32_t since_ckpt;     /* appends since the last root checkpoint */
+	uint32_t undone;         /* blob_db_txn_undone() when this was read */
 } logring_t;
 
 /**

@@ -68,6 +68,7 @@
 #include <zephyr/sys/crc.h>
 
 #include <app/lib/blob_db.h>
+#include <app/lib/containers/ctxn.h>
 #include <app/lib/containers/kvhash.h>
 
 LOG_MODULE_REGISTER(kvhash, CONFIG_BLOB_CONTAINER_KVHASH_LOG_LEVEL);
@@ -144,14 +145,14 @@ static int kv_update(uint64_t id, const void *payload, size_t len)
 {
 	int rc = power_cut();
 
-	return rc != 0 ? rc : blob_db_update(id, payload, len);
+	return rc != 0 ? rc : ctxn_update(id, payload, len);
 }
 
 static int kv_delete(uint64_t id)
 {
 	int rc = power_cut();
 
-	return rc != 0 ? rc : blob_db_delete(id);
+	return rc != 0 ? rc : ctxn_delete(id);
 }
 
 void kvhash_set_inline_max(size_t key_max, size_t val_max)
@@ -296,7 +297,7 @@ static int dir_load_raw(uint64_t root, uint16_t *n_out, uint8_t *depth_out,
 			bool *dying)
 {
 	size_t got = 0;
-	int rc = blob_db_get(root, dir_buf, sizeof(dir_buf), &got);
+	int rc = ctxn_load(root, dir_buf, sizeof(dir_buf), &got);
 
 	if (rc != 0) {
 		return rc;
@@ -487,7 +488,7 @@ static int key_chunk(const struct key_src *k, size_t pos, uint8_t *out, size_t n
 	}
 
 	size_t got = 0;
-	int rc = blob_db_read(k->id, pos, out, n, &got);
+	int rc = ctxn_read(k->id, pos, out, n, &got);
 
 	if (rc != 0) {
 		return rc == -ENOENT ? -EIO : rc;
@@ -909,7 +910,7 @@ static int ent_value(const uint8_t *buf, const struct ent *e,
 	if (vid == 0) {
 		return -EIO;
 	}
-	rc = blob_db_get(vid, out, out_sz, &got);
+	rc = ctxn_get(vid, out, out_sz, &got);
 	if (rc != 0) {
 		return (rc == -ENOENT || rc == -ENOMEM) ? -EIO : rc;
 	}
@@ -943,7 +944,7 @@ static int kvhash_get(uint64_t root, const void *key, size_t klen,
 
 	size_t used = 0;
 
-	rc = blob_db_get(bid, bkt_buf, sizeof(bkt_buf), &used);
+	rc = ctxn_load(bid, bkt_buf, sizeof(bkt_buf), &used);
 	if (rc != 0) {
 		return rc;
 	}
@@ -1016,7 +1017,7 @@ static int kvhash_set(uint64_t root, const void *key, size_t klen,
 	uint64_t old_kid = 0, old_vid = 0;
 
 	if (bid != 0) {
-		rc = blob_db_get(bid, bkt_buf, sizeof(bkt_buf), &used);
+		rc = ctxn_load(bid, bkt_buf, sizeof(bkt_buf), &used);
 		if (rc != 0) {
 			return rc;
 		}
@@ -1189,7 +1190,7 @@ static int kvhash_del(uint64_t root, const void *key, size_t klen)
 
 	size_t used = 0;
 
-	rc = blob_db_get(bid, bkt_buf, sizeof(bkt_buf), &used);
+	rc = ctxn_load(bid, bkt_buf, sizeof(bkt_buf), &used);
 	if (rc != 0) {
 		return rc;
 	}
@@ -1318,7 +1319,7 @@ static int leaf_first_after(uint16_t n, uint16_t start,
 		}
 
 		size_t used = 0;
-		int rc = blob_db_get(bid, bkt_buf, sizeof(bkt_buf), &used);
+		int rc = ctxn_get(bid, bkt_buf, sizeof(bkt_buf), &used);
 
 		if (rc != 0) {
 			return rc;
@@ -1466,7 +1467,7 @@ static int leaf_count(uint16_t n, size_t *acc)
 		}
 
 		size_t used = 0;
-		int rc = blob_db_get(bid, bkt_buf, sizeof(bkt_buf), &used);
+		int rc = ctxn_get(bid, bkt_buf, sizeof(bkt_buf), &used);
 
 		if (rc != 0) {
 			return rc;
@@ -1547,7 +1548,7 @@ static int kvhash_count(uint64_t root, size_t *out)
 static int release_bucket(uint64_t owner, uint16_t i, uint64_t bid)
 {
 	size_t used = 0;
-	int rc = blob_db_get(bid, bkt_buf, sizeof(bkt_buf), &used);
+	int rc = ctxn_get(bid, bkt_buf, sizeof(bkt_buf), &used);
 
 	if (rc == -ENOENT) {
 		return 0;

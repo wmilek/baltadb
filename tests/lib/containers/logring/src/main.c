@@ -321,6 +321,27 @@ ZTEST(logring, test_eviction)
 	zassert_equal(a2.n, a.n, "eviction state survives remount");
 }
 
+/* An open goes on with the appends that the last checkpoint has not seen: a log
+ * that is opened again before each CHECKPOINT appends still evicts. */
+ZTEST(logring, test_eviction_across_reopens)
+{
+	struct logring_cfg cfg = { .capacity_bytes = 40 };
+	const uint32_t most = cfg.capacity_bytes +
+			      CONFIG_BLOB_CONTAINER_LOGRING_CHECKPOINT * 4;
+	uint64_t root;
+	logring_t h;
+
+	zassert_ok(mk(cfg, &root, &h));
+	for (int i = 0; i < 100; i++) {
+		struct logring_stats st;
+
+		zassert_ok(logring_append(&h, "abcd", 4, NULL));
+		zassert_ok(logring_open(root, &h));
+		zassert_ok(logring_stats(&h, &st));
+		zassert_true(st.bytes <= most, "append %d: %u B", i, st.bytes);
+	}
+}
+
 /* §10.2 — zero-length and binary records. */
 ZTEST(logring, test_zero_and_binary)
 {

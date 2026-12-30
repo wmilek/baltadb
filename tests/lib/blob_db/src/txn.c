@@ -545,6 +545,121 @@ ZTEST(blob_db_txn, test_nothing_written_costs_nothing)
 	zassert_equal(tx_info().tx_seq, seq);
 }
 
+/* The last update and the commit in one call. */
+ZTEST(blob_db_txn, test_commit_update)
+{
+	const uint32_t records = tx_info().tx_seq;
+	uint8_t b[24], out[32];
+	size_t got;
+
+	zassert_equal(blob_db_txn_commit_update(tx_id[0], b, sizeof(b)), -EINVAL);
+
+	/* The only write: a plain update, without a transaction number. */
+	memset(b, 0x11, sizeof(b));
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_commit_update(tx_id[0], b, sizeof(b)));
+	zassert_false(blob_db_txn_active());
+	zassert_equal(tx_info().tx_seq, records);
+
+	/* One of two. */
+	zassert_ok(blob_db_txn_begin());
+	memset(b, 0x22, sizeof(b));
+	zassert_ok(blob_db_update(tx_id[1], b, sizeof(b)));
+	zassert_ok(blob_db_txn_commit_update(tx_id[0], b, sizeof(b)));
+	zassert_false(blob_db_txn_active());
+	zassert_equal(tx_info().tx_seq, records + 2);
+
+	/* On an inner level it ends that level only, and a doomed transaction
+	 * takes no update. */
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_begin());
+	memset(b, 0x33, sizeof(b));
+	zassert_ok(blob_db_txn_commit_update(tx_id[0], b, sizeof(b)));
+	zassert_true(blob_db_txn_active());
+	zassert_ok(blob_db_txn_abort());
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_abort());
+	zassert_equal(blob_db_txn_commit_update(tx_id[0], b, sizeof(b)),
+		      -ECANCELED);
+	zassert_false(blob_db_txn_active());
+
+	/* An update that fails ends the transaction all the same. */
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_update(tx_id[1], b, sizeof(b)));
+	zassert_equal(blob_db_txn_commit_update(0, b, sizeof(b)), -EINVAL);
+	zassert_false(blob_db_txn_active());
+	zassert_ok(blob_db_txn_begin());
+	zassert_equal(blob_db_txn_commit_update(0, b, sizeof(b)), -EINVAL);
+	zassert_false(blob_db_txn_active());
+
+	for (int pass = 0; pass < 2; pass++) {
+		for (int i = 0; i < 2; i++) {
+			zassert_ok(blob_db_get(tx_id[i], out, sizeof(out), &got));
+			zassert_equal(got, sizeof(b));
+			zassert_equal(out[0], 0x22);
+		}
+		zassert_ok(blob_db_unmount());
+		zassert_ok(blob_db_mount());
+	}
+}
+
+/* The number moves with every outcome that takes writes back, and with no
+ * other. */
+ZTEST(blob_db_txn, test_undone_number)
+{
+	uint32_t n = blob_db_txn_undone();
+
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(tx_update(0, 60));
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_commit());
+	zassert_ok(blob_db_txn_commit());
+	zassert_ok(tx_update(0, 61));
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_commit_update(tx_id[0], "x", 1));
+	zassert_equal(blob_db_txn_undone(), n);
+
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(tx_update(0, 62));
+	zassert_ok(blob_db_txn_abort());
+	zassert_not_equal(blob_db_txn_undone(), n);
+
+	n = blob_db_txn_undone();
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(blob_db_txn_abort());
+	zassert_equal(blob_db_txn_commit(), -ECANCELED);
+	zassert_not_equal(blob_db_txn_undone(), n);
+
+	/* A commit that failed: what it left is known after the next mount. */
+	n = blob_db_txn_undone();
+	zassert_ok(blob_db_txn_begin());
+	zassert_ok(tx_update(0, 63));
+	tx_power_off();
+	zassert_not_ok(blob_db_txn_commit());
+	zassert_not_equal(blob_db_txn_undone(), n);
+	n = blob_db_txn_undone();
+	zassert_ok(blob_db_unmount());
+	tx_power_on();
+	zassert_ok(blob_db_mount());
+	zassert_not_equal(blob_db_txn_undone(), n);
+
+	/* An update that was to be the only write, and failed. */
+	n = blob_db_txn_undone();
+	zassert_ok(blob_db_txn_begin());
+	zassert_equal(blob_db_txn_commit_update(0, "x", 1), -EINVAL);
+	zassert_not_equal(blob_db_txn_undone(), n);
+
+	/* A new store. */
+	n = blob_db_txn_undone();
+	zassert_ok(blob_db_erase_all());
+	zassert_not_equal(blob_db_txn_undone(), n);
+	n = blob_db_txn_undone();
+	zassert_ok(blob_db_format());
+	zassert_not_equal(blob_db_txn_undone(), n);
+}
+
 ZTEST(blob_db_txn, test_nested_levels_commit_together)
 {
 	zassert_ok(blob_db_txn_begin());

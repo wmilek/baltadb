@@ -66,6 +66,13 @@ Every mutation a container defines must be reducible to this pattern; one that
 cannot (e.g. needing two commits) is outside the contract and requires its own
 crash analysis against P7.
 
+**Across containers.** The protocol makes one container's mutation atomic, not
+several together. With `CONFIG_BLOB_CONTAINERS_TXN` the calls between
+`ctxn_begin()` and `ctxn_commit()` are one step with respect to a crash, whatever
+containers they touch (`include/app/lib/containers/ctxn.h`; design, cost and
+limits: `doc/impl/l2_ctxn.md`). Inside one, a mutation is durable only once the
+outermost commit has returned 0.
+
 ### 2.3 Handles and RAM
 
 `open(root_id)` performs no scan — it reads at most the root i-node to validate

@@ -54,7 +54,8 @@ extern uint32_t kvhash_test_fp_mask;
  * when it reaches 0, that write and every later one fail with -EINTR and do
  * nothing, as if power had gone. blob_db writes are atomic, so cutting
  * between writes reaches every state a real power loss can leave. A test then
- * sets it back to -1 and remounts.
+ * sets it back to -1 and remounts. Not inside a ctxn: there writes wait in RAM,
+ * and cutting between them reaches no state of the flash.
  */
 extern int kvhash_test_cut_after;
 

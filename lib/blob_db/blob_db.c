@@ -42,6 +42,7 @@ static int txn_recover(uint32_t max_txn, uint16_t bad);
 static bool txn_other_open(uint8_t other, uint32_t rot_gen);
 static void txn_recover_pair(bool rotate);
 static int txn_window_open(void);
+static uint32_t g_txn_undone;   /* blob_db_txn_undone(); outlives a mount */
 #endif
 static int recover_compaction(void);
 static int compact_bucket(uint16_t bid, uint64_t replacing);
@@ -6568,6 +6569,14 @@ out:
 
 /* Public API: each call holds g_lock for its whole duration ---------------- */
 
+/* Blobs that were readable may be gone: blob_db_txn_undone(). */
+static inline void undone_raise(void)
+{
+#if defined(CONFIG_BLOB_DB_TXN)
+	g_txn_undone++;
+#endif
+}
+
 int blob_db_mount(void)
 {
 	blob_db_lock();
@@ -6575,6 +6584,7 @@ int blob_db_mount(void)
 
 	if (rc == 0) {
 		maint_reset();
+		undone_raise();   /* it may have undone one, or found it whole */
 	}
 	blob_db_unlock();
 	return rc;
@@ -6594,6 +6604,7 @@ int blob_db_format(void)
 	blob_db_lock();
 	const int rc = in_txn() ? -EBUSY : format_impl();
 
+	undone_raise();
 	if (rc == 0) {
 		maint_reset();
 	}
@@ -6606,6 +6617,7 @@ int blob_db_erase_all(void)
 	blob_db_lock();
 	const int rc = in_txn() ? -EBUSY : erase_all_impl();
 
+	undone_raise();
 	if (rc == 0) {
 		maint_reset();
 	}
@@ -6979,8 +6991,11 @@ static int txn_end(bool commit)
 	}
 	st.txn_doomed = false;
 	if (commit && !doomed) {
-		return txn_close();
+		rc = txn_close();
+		g_txn_undone += (rc != 0);
+		return rc;
 	}
+	g_txn_undone++;
 	rc = st.txn_open ? txn_rollback() : 0;
 	return (rc == 0 && commit) ? -ECANCELED : rc;
 }
@@ -7038,5 +7053,50 @@ int blob_db_txn_commit(void)
 int blob_db_txn_abort(void)
 {
 	return txn_end_locked(false);
+}
+
+int blob_db_txn_commit_update(uint64_t id, const void *payload, size_t len)
+{
+	int rc;
+
+	blob_db_lock();
+	if (st.txn_depth == 0) {
+		blob_db_unlock();
+		return -EINVAL;
+	}
+	if (st.txn_depth == 1 && !st.txn_open && !st.txn_doomed) {
+		/* The only write: atomic by itself, so it needs no record. */
+		st.txn_depth = 0;
+		rc = txn_settle(update_impl(id, payload, len));
+		g_txn_undone += (rc != 0);
+	} else {
+		rc = txn_settle(update_impl(id, payload, len));
+		if (rc == 0) {
+			rc = txn_end(true);
+		} else {
+			(void)txn_end(false);
+		}
+	}
+	blob_db_unlock();
+	blob_db_unlock();   /* the one begin took */
+	return rc;
+}
+
+bool blob_db_txn_active(void)
+{
+	blob_db_lock();
+	const bool active = in_txn();   /* with the lock held: this thread's */
+
+	blob_db_unlock();
+	return active;
+}
+
+uint32_t blob_db_txn_undone(void)
+{
+	blob_db_lock();
+	const uint32_t undone = g_txn_undone;
+
+	blob_db_unlock();
+	return undone;
 }
 #endif /* CONFIG_BLOB_DB_TXN */

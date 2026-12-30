@@ -224,6 +224,17 @@ int blob_db_txn_commit(void);
 /* Undo everything since the outermost begin. */
 int blob_db_txn_abort (void);
 
+/* The last update and the commit in one. If it is the only write, it is made
+ * without a transaction. */
+int blob_db_txn_commit_update(uint64_t id, const void *payload, size_t len);
+
+/* Whether this thread is inside one. */
+bool blob_db_txn_active(void);
+
+/* Changes whenever writes may have been taken back: at every undo, mount,
+ * format and erase_all. For RAM state derived from blobs. */
+uint32_t blob_db_txn_undone(void);
+
 /* ---- Batch operations (optional; CONFIG_BLOB_DB_MULTI, default off) -------
  * A batch is an UNORDERED SET of independent single operations (decision D6):
  * each element is individually atomic per §2 and carries its own result,

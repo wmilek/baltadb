@@ -1,0 +1,16 @@
+/*
+ * A small store, so that the groups of the suite fill buckets and compact
+ * them, and a copy of the whole partition is cheap: the power-cut sweeps
+ * restore one for every cut.
+ */
+&storage_partition {
+	reg = <0x000fc000 DT_SIZE_K(256)>;
+};
+
+&flashcontroller0 {
+	reg = <0x00000000 DT_SIZE_M(2)>;
+};
+
+&flash0 {
+	reg = <0x00000000 DT_SIZE_M(2)>;
+};

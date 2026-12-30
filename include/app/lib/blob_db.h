@@ -108,6 +108,11 @@ extern "C" {
  *   rolls back and returns `-ECANCELED`.
  * - **Ids** allocated inside stay allocated when it is rolled back; they are
  *   never issued again.
+ * - **RAM is not rolled back.** What the caller derived from blobs written
+ *   inside is out of date after a rollback; see `blob_db_txn_undone()`.
+ * - **Lock order.** Take a lock of your own that another thread may hold while
+ *   it calls `blob_db` before begin, and give it back after the end. Taken
+ *   inside the transaction it can deadlock.
  * - **Room.** Until the commit a bucket has to hold an id's old version beside
  *   the new one, so a call can return `-ENOSPC` in a transaction where it
  *   would fit outside one. A partial `write()` to an id the same transaction
@@ -651,6 +656,54 @@ int blob_db_txn_commit(void);
  *                 one can begin until a remount has removed it
  */
 int blob_db_txn_abort(void);
+
+/**
+ * @brief Make one last update and commit, as one call.
+ *
+ * The same as `blob_db_update()` followed by `blob_db_txn_commit()`, or by
+ * `blob_db_txn_abort()` if the update fails. When the transaction has written
+ * nothing else, the update is made outside it: one update is atomic as it is,
+ * so it costs no master record and may be stored as a delta.
+ *
+ * @retval 0        committed, or the inner level ended
+ * @retval -EINVAL  no transaction is open, or the arguments of the update are
+ *                  not valid; in the second case the level was aborted
+ * @retval other    from `blob_db_update()` or `blob_db_txn_commit()`; nothing
+ *                  of the transaction was kept, except after `-EIO`: see
+ *                  `blob_db_txn_commit()`, and with
+ *                  `CONFIG_BLOB_DB_LARGE_PAYLOADS` an update that is the only
+ *                  write and replaces a payload of several slots may be in
+ *                  place, as after `blob_db_update()`
+ */
+int blob_db_txn_commit_update(uint64_t id, const void *payload, size_t len);
+
+/**
+ * @brief Whether the calling thread is inside a transaction.
+ *
+ * Waits for a transaction of another thread to end, like every other call.
+ */
+bool blob_db_txn_active(void);
+
+/**
+ * @brief A number that changes whenever writes that were readable may have been
+ *        taken back.
+ *
+ * That is when a transaction ends without being committed, even one that wrote
+ * nothing, at each mount, and when the store is formatted or erased.
+ * Code that keeps something in RAM that it derived from blobs notes the number
+ * beside it, and derives it anew when the number has changed.
+ */
+uint32_t blob_db_txn_undone(void);
+#else
+static inline bool blob_db_txn_active(void)
+{
+	return false;
+}
+
+static inline uint32_t blob_db_txn_undone(void)
+{
+	return 0;
+}
 #endif /* CONFIG_BLOB_DB_TXN */
 
 #if defined(CONFIG_BLOB_DB_MAINT_WORK) || defined(__DOXYGEN__)

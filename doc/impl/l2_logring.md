@@ -54,8 +54,11 @@ detects a cycle (`-EIO`).
 ## 3. RAM handle
 
 `{ root, epoch, capacity_bytes, tail_id, next_free, head_id, live_bytes,
-count, since_ckpt }` — pointers and counters only, no record data. Filled by
-`open` (§6); discardable at any time since every append is already durable.
+count, since_ckpt, undone }` — pointers and counters only, no record data. Filled
+by `open` (§6); discardable at any time since every append is already durable,
+except inside a transaction. `undone` is `blob_db_txn_undone()` at the time of the
+open: when it has changed, the next call opens the log again
+(`doc/impl/l2_ctxn.md` §2).
 
 ## 4. Append (warm O(1))
 
@@ -114,8 +117,10 @@ and destroy is retryable.
 from `waypoint_id` to the first unbound id to recover the exact `tail_id` /
 `next_free` — and, from the same walk, the exact `count` / `live_bytes` (the
 entries after the waypoint are precisely those appended since the last
-checkpoint). `head_id` comes from the root; a pre-first-checkpoint crash
-(`head_id == 0` with a bound entry) takes the waypoint as the oldest.
+checkpoint). Their number is also the new `since_ckpt`, so that a log which is
+opened more often than every `K` appends still checkpoints and evicts. `head_id`
+comes from the root; a pre-first-checkpoint crash (`head_id == 0` with a bound
+entry) takes the waypoint as the oldest.
 
 ## 7. Reading
 
