@@ -189,10 +189,15 @@ CONFIG_BLOB_CONTAINER_KVHASH=y
 CONFIG_BLOB_CONTAINER_LOGRING=y
 ```
 
-For a flat settings store, `kvdb` (`CONFIG_BLOBDB_KVDB=y`) does all of this in
-two calls:
+For a flat settings store you need no data model of your own: `kvdb`
+(`CONFIG_BLOBDB_KVDB=y`) brings one. Mount the store, then open and set:
 
 ```c
+kvdb_t db;
+
+blob_db_mount();
+rootreg_init();
+
 kvdb_open(&db, "config", NULL);
 kvdb_set(&db, "wifi.ssid", "home", 4);
 ```
