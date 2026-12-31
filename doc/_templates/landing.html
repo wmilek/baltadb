@@ -32,6 +32,10 @@ header{padding-block:22px clamp(32px,4vw,56px)}
 .top svg{width:66px;height:auto}
 .hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(26px,4vw,60px);align-items:center}
 .lead{font-size:clamp(17px,1.9vw,20px);line-height:1.5;margin:20px 0 26px}
+.use{font-size:19px;margin-bottom:12px}
+.uses{list-style:none;margin:0 0 18px;padding:0;border-top:1px solid #7f98f5}
+.uses li{display:grid;grid-template-columns:minmax(0,190px) minmax(0,1fr);gap:0 20px;padding:11px 0;border-bottom:1px solid #7f98f5;line-height:1.45}
+.uses b{font-weight:600}.share{margin-bottom:24px}
 .acts{display:flex;flex-wrap:wrap;gap:12px;margin:0}
 .acts a,.keys-ctl button{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border:2px solid #fff;font:600 16px Inter,sans-serif;text-decoration:none;cursor:pointer}
 .acts a:first-child,.keys-ctl button{background:#fff;color:#1240e0}
@@ -70,7 +74,7 @@ pre{margin:0 0 14px;padding:16px;background:var(--bg);border:1px solid var(--lin
 .status{margin:28px 0 0;max-width:74ch}
 footer{padding-block:22px;display:flex;flex-wrap:wrap;gap:6px 24px;font-size:15px;color:var(--soft)}footer span{margin-inline-end:auto}
 @media(max-width:860px){.hero,.two{grid-template-columns:minmax(0,1fr)}.next{grid-template-columns:repeat(2,minmax(0,1fr))}.next a:nth-child(3){border-inline-start:0}.next a:nth-child(n+3){border-top:1px solid #7f98f5}}
-@media(max-width:640px){.top{gap:4px 16px;font-size:15px}.top b{flex:1 0 100%}.probs>div,.stack div,.next{grid-template-columns:minmax(0,1fr)}.nums{grid-template-columns:minmax(0,1fr)}.next a+a{border-inline-start:0;border-top:1px solid #7f98f5}pre{font-size:12.5px;padding:12px}.stack i::before{height:24px}}
+@media(max-width:640px){.uses li{grid-template-columns:minmax(0,1fr)}.top{gap:4px 16px;font-size:15px}.top b{flex:1 0 100%}.probs>div,.stack div,.next{grid-template-columns:minmax(0,1fr)}.nums{grid-template-columns:minmax(0,1fr)}.next a+a{border-inline-start:0;border-top:1px solid #7f98f5}pre{font-size:12.5px;padding:12px}.stack i::before{height:24px}}
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
 </head>
@@ -107,7 +111,14 @@ footer{padding-block:22px;display:flex;flex-wrap:wrap;gap:6px 24px;font-size:15p
 <div class="hero">
 <div>
 <h1>An embedded database for Zephyr</h1>
-<p class="lead">BaltaDB keeps a device's settings, records, files and logs in flash memory. Every change is atomic: after a power cut, the data is either as it was before the change or as it is after it, never in between.</p>
+<p class="lead">BaltaDB keeps your application's data in flash memory. After a power cut, the data is either as it was before a change or as it is after it, never in between.</p>
+<h2 class="use">In your application, use it as</h2>
+<ul class="uses">
+<li><b>A key-value store</b>Holds 10&nbsp;000 keys and more, each with its value.</li>
+<li><b>Your own data model</b>For complex data, with several tables and indexes.</li>
+<li><b>A file system</b>Registered with Zephyr, so you use its usual file functions.</li>
+</ul>
+<p class="share">All three share the same code. That makes BaltaDB small enough for small microcontrollers: <a href="#size">23.3 KB of flash</a> for all its layers.</p>
 <p class="acts"><a href="#start">Get started</a><a href="{{ pathto('documentation') }}">Read the documentation</a></p>
 </div>
 <figure>
@@ -128,9 +139,9 @@ footer{padding-block:22px;display:flex;flex-wrap:wrap;gap:6px 24px;font-size:15p
 <div><div><h3>There is no plan for migration</h3><p>Nobody thinks about moving to a new format until the devices are in the field.</p></div><p class="fix">Each application keeps one versioned superblock. Newer firmware adds structures to it. Older firmware refuses a store it does not understand, and writes nothing.</p></div>
 </div>
 </section>
-<section class="zone">
+<section class="zone" id="size">
 <h2>The whole database takes 23.3 KB of flash</h2>
-<p class="under">You describe your data the way you would in RAM, as a hash map of records or a log of events, and BaltaDB makes it persistent. Your firmware links only the layers it uses.</p>
+<p class="under">The key-value store, the file system and your own data model are built from the same parts, so your firmware carries that code only once. You describe your data the way you would in RAM, as a hash map of records or a log of events, and link only the layers you use.</p>
 <div class="stack">
 <div><span><b>kvdb and blobfs</b><small>named key-value stores, and files for Zephyr's file system API</small></span><i style="--w:4">4.0 KB</i></div>
 <div><span><b>kvhash and logring</b><small>a hash map, and a log that drops its oldest entries</small></span><i style="--w:6.8">6.8 KB</i></div>
@@ -140,11 +151,11 @@ footer{padding-block:22px;display:flex;flex-wrap:wrap;gap:6px 24px;font-size:15p
 <div class="base"><span><b>UBI volume</b><small>wear leveling, from the zephyr-ubi project</small></span><i style="--w:22">22.0 KB</i></div>
 <div class="base"><span><b>PSA Crypto</b><small>from Mbed TLS, shared with the rest of your firmware</small></span><i style="--w:14.1">14.1 KB</i></div>
 </div>
-<p class="under" style="margin:28px 0 0">Measured on the nRF5340 with every layer enabled (<a href="https://github.com/wmilek/baltadb/blob/main/app_footprint/RESULTS.md">full breakdown</a>). The two lower layers come on top of the 23.3 KB, and a raw flash partition can replace both. RAM is fixed at build time and depends mostly on the erase block size of your flash.</p>
+<p class="under" style="margin:28px 0 0">Measured on the nRF5340 with every layer enabled (<a href="https://github.com/wmilek/baltadb/blob/main/app_footprint/RESULTS.md">full breakdown</a>). The two lower layers come on top of the 23.3 KB, and a raw flash partition can replace both. The code that registers the file system with Zephyr is not in these figures. RAM is fixed at build time and depends mostly on the erase block size of your flash.</p>
 </section>
 <section>
 <h2>Measured on real boards</h2>
-<p class="under">On an nRF52840 DK, with the data in its external flash chip. Results for the nRF5340 DK and the Seeed XIAO nRF52840 are in the repository too.</p>
+<p class="under">On an nRF52840 DK, with the data in its external flash chip. Results for the nRF5340 DK and the Seeed XIAO nRF52840 are in the repository too. Our largest run, on the nRF5340 DK, kept 10&nbsp;000 people and their 24&nbsp;932 cards in one store.</p>
 <dl class="nums">
 <div><dd>0.5 ms</dd><dt>to read a 32-byte object (<a href="https://github.com/wmilek/baltadb/blob/main/app_perf_blob_db/RESULTS.md">storage benchmark</a>)</dt></div>
 <div><dd>1.4 ms</dd><dt>to update it, safe against a power cut (same benchmark)</dt></div>
@@ -174,7 +185,7 @@ rootreg_init();
 
 kvdb_open(&amp;db, "config", NULL);
 kvdb_set(&amp;db, "wifi.ssid", "home", 4);</code></pre>
-<p>Every call returns 0 or a negative errno. When <code>kvdb_set()</code> returns 0, the value is safely in flash. The <a href="https://github.com/wmilek/baltadb#basic-usage">README</a> shows how to build your own data model.</p></div>
+<p>Every call returns 0 or a negative errno. When <code>kvdb_set()</code> returns 0, the value is safely in flash. If you expect thousands of keys, pass a <code>kvdb_config</code> that says so instead of <code>NULL</code>. The <a href="https://github.com/wmilek/baltadb#basic-usage">README</a> shows how to build your own data model.</p></div>
 </div>
 </section>
 <section class="blue">
