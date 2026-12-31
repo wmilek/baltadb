@@ -25,6 +25,13 @@ myst_heading_anchors = 3
 # the default (Python) lexer colour them.
 highlight_language = 'none'
 
+# The site opens on a landing page, _templates/landing.html, a complete HTML
+# page of its own that is built as index.html. The documentation starts at
+# documentation.html.
+root_doc = 'documentation'
+templates_path = ['_templates']
+html_additional_pages = {'index': 'landing.html'}
+
 # proposals/sizing is a measurement harness (see its README), not a doc page.
 exclude_patterns = ['_build_sphinx', '_doxygen', 'proposals/sizing',
                     'Thumbs.db', '.DS_Store']
@@ -33,6 +40,10 @@ exclude_patterns = ['_build_sphinx', '_doxygen', 'proposals/sizing',
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
 
 html_theme = 'alabaster'
+# The way back from the documentation to the landing page.
+html_theme_options = {
+    'extra_nav_links': {'BaltaDB home page': 'https://wmilek.github.io/baltadb/'},
+}
 html_static_path = ['_static']
 html_logo = '_static/logo/armadillo.svg'
 html_favicon = '_static/logo/armadillo.svg'
@@ -94,6 +105,7 @@ def _is_shallow(srcdir):
 
 
 def _add_lastmod(app, sitemap):
+    import os
     import xml.etree.ElementTree as ET
     from sphinx.util import logging
 
@@ -107,6 +119,9 @@ def _add_lastmod(app, sitemap):
     base = app.config.html_baseurl
     source = {base + app.builder.get_target_uri(d): app.env.doc2path(d)
               for d in app.env.found_docs}
+    # The landing page is a template, not one of the found documents.
+    source[base + app.builder.get_target_uri('index')] = \
+        os.path.join(app.srcdir, '_templates', 'landing.html')
 
     tree = ET.parse(sitemap)
     for url in tree.getroot().findall(f'{{{ns}}}url'):
