@@ -28,6 +28,8 @@
 #include <app/lib/blob_db.h>
 #include <app/lib/containers/logring.h>
 
+#include "container_scratch.h"
+
 LOG_MODULE_REGISTER(logring, CONFIG_BLOB_CONTAINER_LOGRING_LOG_LEVEL);
 
 /* On-flash format v1 — frozen. */
@@ -76,9 +78,9 @@ BUILD_ASSERT(CLOG_K >= 1 && CLOG_K <= 64, "checkpoint interval must be 1..64");
 static int entry_read(uint64_t id, uint64_t *next_id,
 		      void *out, size_t out_sz, size_t *out_len)
 {
-	uint8_t buf[CONFIG_BLOB_DB_MAX_PAYLOAD_LEN];
+	uint8_t *buf = container_scratch.a;
 	size_t got;
-	int rc = blob_db_get(id, buf, sizeof(buf), &got);
+	int rc = blob_db_get(id, buf, sizeof(container_scratch.a), &got);
 
 	if (rc < 0) {
 		return rc;
@@ -111,7 +113,7 @@ static int entry_read(uint64_t id, uint64_t *next_id,
 static int entry_write(uint64_t id, uint64_t next_id,
 		       const void *rec, size_t len)
 {
-	uint8_t buf[CONFIG_BLOB_DB_MAX_PAYLOAD_LEN];
+	uint8_t *buf = container_scratch.a;
 	struct clog_entry_hdr h = { .next_id = next_id, .len = (uint16_t)len };
 
 	memcpy(buf, &h, CLOG_ENTRY_HDR);
