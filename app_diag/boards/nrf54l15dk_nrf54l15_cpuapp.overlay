@@ -1,8 +1,7 @@
 /*
  * The store on the nRF54L15-DK's MX25R64: the same chip as the nRF5340-DK's,
  * but on SPI00 (jedec,spi-nor, single line, 8 MHz) rather than QSPI. The whole
- * chip, 64 KB sectors, as app_cbor_persondb and nrf_ble_scanner_with_db lay it
- * out on this board.
+ * chip, 64 KB sectors.
  *
  * The SoC's internal storage_partition (RRAM) is removed so that the label
  * "storage" names the external part only.

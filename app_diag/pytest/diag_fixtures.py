@@ -5,9 +5,10 @@
 
 Built byte by byte from the layouts the libraries wrote (see the comments in
 app_diag/src/diag_decode.c), so a store can hold formats no current firmware
-writes: a one-level kvhash, the inline logring ring, the 16-byte blobfs meta,
-the persondb superblock v1. Imported with `blob_db import`, they give `diag`
-something to recognise. Every object fits a 256-byte payload.
+writes: a one-level kvhash, the inline logring ring, the 16-byte blobfs meta.
+Imported with `blob_db import`, they give `diag` something to recognise. The
+applications are made up: `diag` knows none, and has to treat all of them
+alike. Every object fits a 256-byte payload.
 
 Run as a script, it prints the shell commands that format a store and import
 the objects, for piping into the native_sim build by hand:
@@ -147,16 +148,38 @@ def cbor(v) -> bytes:
     raise TypeError(v)
 
 
+def cbor_indef(v) -> bytes:
+    """As cbor(), but maps of indefinite length: what zcbor writes without
+    CONFIG_ZCBOR_CANONICAL."""
+    if isinstance(v, dict):
+        return b'\xbf' + b''.join(cbor(k) + cbor_indef(x)
+                                  for k, x in v.items()) + b'\xff'
+    return cbor(v)
+
+
+def superblock(version: int, tables: dict[int, tuple[int, int, int]],
+               extra: dict | None = None, enc=cbor) -> bytes:
+    """An application superblock, doc/application_model.md section 2.1.
+    tables: table_id -> (root, class, schema); extra: the application's own
+    keys, 3 and up."""
+    return enc({1: version,
+                2: {t: {1: root, 2: cls, 3: schema}
+                    for t, (root, cls, schema) in tables.items()},
+                **(extra or {})})
+
+
 def objects() -> dict[int, bytes]:
-    person = cbor({1: 1, 2: 'Ada', 3: 'R&D', 4: 'Eng', 5: 0, 6: 0, 7: 1234,
+    record = cbor({1: 1, 2: 'Ada', 3: 'R&D', 4: 'Eng', 5: 0, 6: 0, 7: 1234,
                    8: 3, 9: [b'\x01\x02\x03\x04']})
     return {
-        # The registry: four roots this tool knows by key, one it does not,
-        # and one that names no object.
+        # The registry: two roots of the libraries, a bare log, two
+        # applications with the recommended superblock, and an entry that
+        # names no object.
         1: rreg([(fourcc('KVDB') << 32 | fnv1a32('cfg'), 10),
                  (fourcc('BFS1') << 32, 20),
-                 (fourcc('PADB') << 32, 30),
+                 (fourcc('SENS') << 32, 30),
                  (fourcc('LOGR') << 32 | 1, 40),
+                 (fourcc('APPX') << 32 | 1, 80),
                  (fourcc('XXXX') << 32 | 7, 99)]),
 
         # kvdb "cfg": a v3 kvhash, two buckets, one entry spilled both ways.
@@ -177,20 +200,38 @@ def objects() -> dict[int, bytes]:
         23: b'hello world',
         24: kvhash_dir(2, 1, [0]),
 
-        # persondb v2: a two-level people map and a credentials map.
-        30: cbor({1: 2, 2: {1: {1: 31, 2: 0, 3: 1}, 2: {1: 32, 2: 0, 3: 1}},
-                  3: 5, 4: 1, 5: 9}),
+        # An application with a two-level map and an empty one, and three
+        # numbers of its own in the superblock.
+        30: superblock(2, {1: (31, 0, 1), 2: (32, 0, 1)}, {3: 5, 4: 1, 5: 9}),
         31: kvhash_dir(3, 2, [33, 34]),
-        32: kvhash_dir(3, 1, [0]),
+        32: kvhash_dir(3, 1, [0, 0]),
         33: kvhash_dir(3, 1, [35, 0]),
         34: kvhash_dir(3, 1, [0, 0]),
-        35: kv_entry(b'p00000001', person),
+        35: kv_entry(b'p00000001', record),
 
         # A logring chain: root, two entries, 43 reserved for the next.
         40: clog_chain_root(0xdeadbeef, head=41, waypoint=42, count=2,
                             live=11),
         41: clog_entry(42, b'first'),
         42: clog_entry(43, b'second'),
+
+        # Another application: a map with one entry spilled both ways, a log
+        # caught between the root write of an eviction and its deletes (79 is
+        # what it had yet to delete), and an empty map.
+        80: superblock(7, {1: (81, 0, 1), 5: (86, 1, 2), 9: (90, 2, 1)},
+                       {3: 'cfg', 4: [1, 2]}),
+        81: kvhash_dir(3, 1, [82, 0, 83]),
+        82: kv_entry(b'k1', b'v1') +
+            kv_entry(('spill', 300, 84, 0x5a5a5a5a), ('spill', 400, 85)),
+        83: kv_entry(b'k2', b'v2'),
+        84: b'\xcc' * 40,
+        85: b'\xbb' * 40,
+        79: clog_entry(87, b'evicted'),
+        86: clog_chain_root(0x1234, head=87, waypoint=88, count=2, live=6,
+                            evict=(79, 87)),
+        87: clog_entry(88, b'one'),
+        88: clog_entry(89, b'two'),
+        90: kvhash_dir(3, 1, [0, 0]),
 
         # Past formats.
         50: clog_ring([(1, b'abc'), (2, b'defg')], next_seq=3),
@@ -204,6 +245,9 @@ def objects() -> dict[int, bytes]:
                       to_dir=24, name_max=20, align=4),
         60: blobfs_v2(21, body=23, frm='dk', to='moved', from_dir=21,
                       to_dir=21, align=8),     # from the DK, before packing
+
+        # A superblock in an application's own layout: a version, but a list
+        # of ids where the directory would be. To this tool, just CBOR.
         57: cbor({1: 1, 2: [70, 71], 3: 72, 4: 3, 5: 1, 6: 2}),
 
         # States and oddities.

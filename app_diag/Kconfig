@@ -3,6 +3,27 @@
 # Copyright (c) 2026
 # SPDX-License-Identifier: Apache-2.0
 
+# Defaults for this app of options that other modules define. Here rather than
+# in prj.conf, because they depend on the payload size and on what is built.
+
+# logring reads an entry into a buffer of one payload on the caller's stack,
+# and `diag app delete` calls it from the shell thread. diag_apps.c checks the
+# sum. 16 KB is what `blob_db maintain` with a budget needs: it runs UBI
+# relocations, and their AES-CMAC, on the same thread.
+config SHELL_STACK_SIZE
+	default 49152 if APP_DIAG_APP_DELETE && BLOB_DB_MAX_PAYLOAD_LEN > 16384
+	default 32768 if APP_DIAG_APP_DELETE && BLOB_DB_MAX_PAYLOAD_LEN > 8192
+	default 16384
+
+if BLOB_ROOTREG
+
+# rootreg refuses a registry with more roots than this. The store may come
+# from firmware that raised it, so take what fits the default payload.
+config ROOTREG_MAX_ROOTS
+	default 15 if BLOB_DB_MAX_PAYLOAD_LEN >= 248
+
+endif
+
 menu "Zephyr"
 source "Kconfig.zephyr"
 endmenu
@@ -32,15 +53,39 @@ config APP_DIAG_STRUCT
 	depends on SHELL && BLOB_DB_INSPECT
 	help
 	  Add a `diag` shell group that names what each live object is: the
-	  root registry, kvdb and blobfs metas, the persondb superblock,
+	  root registry, kvdb and blobfs metas, application superblocks,
 	  kvhash directories and buckets, logring roots and entries. `scan`
 	  classifies every object and counts them by type, `roots` walks the
-	  root registry one level down, `show` decodes one object.
+	  root registry one level down, `show` decodes one object, `app list`
+	  and `app show` name the installed applications and the containers
+	  each one owns.
 
 	  The formats, the current ones and those earlier builds wrote, are
 	  compiled into app_diag (src/diag_decode.c); the libraries carry none
-	  of this. Read-only: only blob_db_size(), blob_db_read() and the
-	  inspect API are called.
+	  of this. Read-only, APP_DIAG_APP_DELETE aside: only blob_db_size(),
+	  blob_db_read() and the inspect API are called.
+
+config APP_DIAG_APP_DELETE
+	bool "diag app delete: remove an installed application"
+	default y
+	depends on APP_DIAG_STRUCT
+	select BLOB_ROOTREG
+	select BLOB_CONTAINER_KVHASH
+	imply BLOB_CONTAINER_LOGRING
+	help
+	  Add `diag app delete <app> [yes]`, which destroys every container
+	  an application's superblock lists, then the superblock and its root
+	  registry entry. The superblock must have the layout that
+	  doc/application_model.md section 2.1 recommends, and every
+	  container must be one that a library in this build can destroy;
+	  anything else is refused before the first write.
+
+	  This is the only `diag` command that writes. Without it the build
+	  links no container library, and keeps the two payload-sized buffers
+	  of kvhash in RAM for other uses.
+
+	  With BLOB_CONTAINER_LOGRING=n, an application that owns a logring
+	  is refused.
 
 config APP_DIAG_BUF_SIZE
 	int "Bytes of one object diag reads"
@@ -55,10 +100,24 @@ config APP_DIAG_BUF_SIZE
 
 config APP_DIAG_HINTS_MAX
 	int "References diag tracks from the root registry"
-	default 32
+	default 64
 	range 4 1024
 	depends on APP_DIAG_STRUCT
 	help
 	  `diag scan` labels the registry's roots, and what each root points
 	  at, with where they are referenced from, and lists those that name
-	  no object. This many fit; 24 bytes each.
+	  no object. `diag app delete` checks that no other registry entry
+	  reaches what it is about to delete, and refuses when there are more
+	  references than fit. This many do; 40 bytes each.
+
+config APP_DIAG_TABLES_MAX
+	int "Tables diag reads from one application superblock"
+	default 32
+	range 1 64
+	depends on APP_DIAG_STRUCT
+	help
+	  Containers of one application that `diag` lists. An application
+	  with more is listed in part. While there is one in the store,
+	  `diag app delete` refuses to delete any: it could not tell whether
+	  two of them share a container.
+	  Two directories of this size are kept, 32 bytes per table.

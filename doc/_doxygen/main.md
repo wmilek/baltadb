@@ -24,4 +24,4 @@ on-flash formats and their rationale — are published next to this reference
 as the [design documentation].
 
 [BaltaDB]: https://github.com/wmilek/baltadb
-[design documentation]: https://wmilek.github.io/baltadb/
+[design documentation]: https://wmilek.github.io/baltadb/documentation.html

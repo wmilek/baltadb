@@ -24,6 +24,7 @@ Status: v2 · Top-level document; per-layer detail lives in `doc/layers/`
 | [`doc/impl/l2_logring.md`](impl/l2_logring.md) | **Implementation design**: the `logring` per-entry log — format, algorithms, crash model |
 | [`doc/impl/l2_seq.md`](impl/l2_seq.md) | **Implementation design** (draft, not implemented): the `seq` sparse indexed array — layout, costs, mutation order, crash analysis |
 | [`doc/tools/blob_db_export.md`](tools/blob_db_export.md) | Tools: the `blob_db` export/import line format and the host script that checks and extracts it |
+| [`doc/tools/app_diag.md`](tools/app_diag.md) | Tools: what the diagnostics firmware lets you find out — on the device, with the host script, and on a PC on a dump; the full command reference is `app_diag/README.md` |
 | `doc/proposals/` | **Change proposals** (non-normative until accepted): analysis + design for a change that spans a contract and its implementation |
 | `doc/reviews/*.md` | Dated reviews of this document set, with findings and their resolution |
 

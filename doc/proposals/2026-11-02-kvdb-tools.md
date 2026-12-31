@@ -1,6 +1,6 @@
 # Design change proposal — kvdb tools: one shell, on the device and on images
 
-Status: **proposal**, step 1 and part of steps 2 and 4 landed (`app_diag/`, `blob_db mount` · `unmount` · `format`, `blob_db export` · `import`, `diag` structure recognition) · 2026-11-02
+Status: **proposal**, step 1 and part of steps 2 and 4 landed (`app_diag/`, `blob_db mount` · `unmount` · `format`, `blob_db export` · `import`, `diag` structure recognition, `diag app`) · 2026-11-02
 · Builds on: `lib/blob_db/blob_db_shell.c`, `include/app/lib/blob_db_inspect.h`,
   the store seam `lib/blob_db/blob_db_store.h`
 · Governed by `doc/principles.md`
@@ -55,6 +55,7 @@ blob_db  info · stats · buckets · bucket · id · dump · maintain · iostats
          export · import (logical dump, doc/tools/blob_db_export.md)         exists (import: SHELL_ADMIN)
          ls · get · verify                                                   later
 diag     scan · roots · show · formats (structure recognition, app_diag)    exists
+         app list · show · delete (installed applications, app_diag)         exists
 ubi      info · peb · ec-hist (wear)                                         L0
 rootreg  ls · get · set · rm                                                 L1½
 kvdb     stores · ls · get · set · rm · stats                                L3
@@ -182,24 +183,48 @@ no later step changes what an earlier one does.
 enumerates the live objects (the inspect API, as export does), reads each with
 `blob_db_read()`, and names it from its bytes: the magic and length checks of
 the root registry, kvdb meta, blobfs meta, kvhash directory and logring root,
-the CBOR shape of the persondb superblock, and, for types without a magic, the
-layout of a kvhash bucket or a logring entry. `diag roots` walks the registry
-one level down; `diag show` decodes one object and lists every id it names.
+and, for types without a magic, the layout of an application superblock, a
+kvhash bucket or a logring entry. `diag roots` walks the registry one level
+down; `diag show` decodes one object and lists every id it names.
 
 The formats are a copy, in `diag_decode.c`, kept in the app so that the
 libraries carry no diagnostic code. The copy holds every layout earlier
 firmware wrote as well: a one-level kvhash, the inline logring ring, three
-blobfs metas, the persondb superblock v1. That is what an image from the field
-needs. It is the second implementation of the formats §1.1 left out, limited
-to what naming and printing need. Nothing acts on its verdicts. Reachability
-(§1.5) still needs the per-container walkers, and should not be built on this
-copy: a stale copy would report live objects as leaked.
+blobfs metas. That is what an image from the field needs. It is the second
+implementation of the formats §1.1 left out, limited to what naming and
+printing need. Nothing acts on its verdicts alone (§3.2). Reachability (§1.5)
+still needs the per-container walkers, and should not be built on this copy: a
+stale copy would report live objects as leaked.
+
+The copy holds no application's own format. An earlier version decoded the
+persondb superblock, and could take another application's for one: a version 2
+and three numbers of its own were enough.
 
 Built against images written by the libraries themselves (kvdb, blobfs,
 logring and a 200-person `app_cbor_persondb` store), every object came out
 named and none suspect. That check found one fact the copy now encodes. The
 blobfs meta is not packed: its length follows the writer's u64 alignment, 72
 bytes on the DK and 68 on `native_sim`.
+
+### 3.2 Installed applications (`diag app`)
+
+`diag app list` · `show` · `delete` work on any application whose superblock
+has the layout `doc/application_model.md` §2.1 recommends. The directory in it
+says which containers the application owns, so this needs neither the
+per-container walkers of §1.5 nor any knowledge of the application. That is the
+point: the tool is for applications developed in other repositories, and
+`app_cbor_persondb` gets no treatment they do not.
+
+`delete` is the first command here that acts on a structure. The formats copied
+into `diag_decode.c` only choose which library to ask: `kvhash` or `logring`
+has to accept the root, and its own `destroy` releases it. Everything is
+checked first, and the order (containers, superblock, registry entry) makes a
+repeat finish what a power cut interrupted.
+
+Checked on `native_sim` against a 1000-person `app_cbor_persondb` store of 1523
+objects. The process was killed at 900 random moments around a delete, 267 of
+them part-way through it; after a remount, running the command again left the
+empty registry and nothing else every time.
 
 ## 4. Open questions
 

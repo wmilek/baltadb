@@ -6,7 +6,7 @@
 <a href="https://github.com/wmilek/baltadb/actions/workflows/docs.yml?query=branch%3Amain">
   <img alt="Documentation build" src="https://github.com/wmilek/baltadb/actions/workflows/docs.yml/badge.svg?branch=main">
 </a>
-<a href="https://wmilek.github.io/baltadb">
+<a href="https://wmilek.github.io/baltadb/documentation.html">
   <img alt="Documentation" src="https://img.shields.io/badge/documentation-3D578C?logo=sphinx&logoColor=white">
 </a>
 <a href="https://wmilek.github.io/baltadb/doxygen">
@@ -174,7 +174,9 @@ int sensdb_event_add(const void *ev, size_t len)
 Every call returns 0 or a negative errno, and every `set` and `append` is
 durable and atomic when it returns. After a reboot, `sensdb_open()` finds the
 same data through one registry entry, in a few bounded reads. A real
-application also stores its superblock in a portable format such as CBOR, and
+application also stores its superblock in the
+[recommended CBOR layout](doc/application_model.md#21-the-table-directory),
+which lets the diagnostics firmware list the application and delete it, and
 handles a power cut during the first build; `app_cbor_persondb` does both, and
 [`doc/application_model.md`](doc/application_model.md) explains how to plan
 upgrades and downgrades.
@@ -189,10 +191,15 @@ CONFIG_BLOB_CONTAINER_KVHASH=y
 CONFIG_BLOB_CONTAINER_LOGRING=y
 ```
 
-For a flat settings store, `kvdb` (`CONFIG_BLOBDB_KVDB=y`) does all of this in
-two calls:
+For a flat settings store you need no data model of your own: `kvdb`
+(`CONFIG_BLOBDB_KVDB=y`) brings one. Mount the store, then open and set:
 
 ```c
+kvdb_t db;
+
+blob_db_mount();
+rootreg_init();
+
 kvdb_open(&db, "config", NULL);
 kvdb_set(&db, "wifi.ssid", "home", 4);
 ```
@@ -217,7 +224,7 @@ Then read, in this order:
 | [`samples/`](samples) | the smallest complete program per API |
 | [`app_cbor_persondb/`](app_cbor_persondb) | a real application on BaltaDB: fourteen practices, each with the failure it prevents |
 | [`doc/application_model.md`](doc/application_model.md) | how to design your own data model |
-| <https://wmilek.github.io/baltadb/> | the design documents, and the [API reference](https://wmilek.github.io/baltadb/doxygen/) |
+| <https://wmilek.github.io/baltadb/documentation.html> | the design documents, and the [API reference](https://wmilek.github.io/baltadb/doxygen/) |
 | [`doc/architecture.md`](doc/architecture.md) | the whole design, with a map of every document |
 
 The benchmarks (`app_perf_*`, each with hardware results in `RESULTS.md`), the
@@ -226,6 +233,12 @@ each have a README of their own. Every module is selected by its own Kconfig
 symbol, so a disabled one costs no flash and no RAM; the options are described
 in each `Kconfig` file. The tests run with
 `west twister -T baltadb -p native_sim`.
+
+## Contributing
+
+Do you have a Zephyr board? Run BaltaDB on it, cut the power, and send us the
+log. [The contributing page](https://wmilek.github.io/baltadb/contributing.html)
+explains how, and lists other ways to help. First-time contributors are welcome.
 
 ## License
 
