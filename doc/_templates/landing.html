@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BaltaDB: embedded database for Zephyr</title>
+<meta name="description" content="BaltaDB is an open-source embedded database for Zephyr. It keeps settings, records, files and logs in flash, and every change is atomic: a power cut leaves the old version or the new one, never a mix.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="BaltaDB: embedded database for Zephyr">
+<meta property="og:description" content="Settings, records, files and logs in flash, on a microcontroller. A power cut leaves the old version or the new one, never a mix.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Space+Grotesk:wght@600&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0d14,#e9ecf8);--soft:light-dark(#4a5066,#a9b1cc);--zone:light-dark(#eef2ff,#121829);--line:light-dark(#c3cdf5,#2b3557);--link:light-dark(#1240e0,#9db2ff);--bar:light-dark(#1240e0,#5c7df2);--base:light-dark(#aebbe8,#3a4770)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
+header,section,footer{padding-inline:max(16px,calc((100vw - 1120px)/2))}
+section{padding-block:clamp(36px,5vw,72px)}
+h1,h2,h3{font-family:"Space Grotesk",Inter,sans-serif;font-weight:600;line-height:1.12;margin:0;text-wrap:balance}
+h1{font-size:clamp(36px,5.4vw,52px);line-height:1.05}h2{font-size:clamp(26px,3.2vw,34px)}h3{font-size:19px}
+p{margin:0 0 14px}a{color:var(--link);text-underline-offset:3px}
+a:focus-visible,button:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}code{font-size:.9em;overflow-wrap:anywhere}
+.blue{background:#1240e0;color:#fff}.blue a{color:#fff}.blue :focus-visible{outline-color:#fff}
+.zone{background:var(--zone)}
+.under{max-width:68ch;margin:14px 0 30px;color:var(--soft)}
+
+header{padding-block:22px clamp(32px,4vw,56px)}
+.top{display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px;margin-bottom:clamp(26px,4vw,48px)}
+.top b{display:flex;align-items:center;gap:12px;font:600 20px "Space Grotesk",Inter,sans-serif;margin-inline-end:auto}
+.top svg{width:66px;height:auto}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(26px,4vw,60px);align-items:center}
+.lead{font-size:clamp(17px,1.9vw,20px);line-height:1.5;margin:20px 0 26px}
+.acts{display:flex;flex-wrap:wrap;gap:12px;margin:0}
+.acts a,.keys-ctl button{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border:2px solid #fff;font:600 16px Inter,sans-serif;text-decoration:none;cursor:pointer}
+.acts a:first-child,.keys-ctl button{background:#fff;color:#1240e0}
+.acts a:hover,.keys-ctl button:hover{text-decoration:underline}
+figure{margin:0}.keys{position:relative}.keys svg{display:block;width:100%;height:auto}
+.cut{position:absolute;inset-inline:0;border-top:2px solid #fff}.cut[hidden]{display:none}
+.cut span{position:absolute;right:0;top:0;background:#fff;color:#1240e0;font-weight:600;font-size:14px;line-height:28px;padding:0 10px}
+dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin:14px 0}
+dl div{display:flex;flex-direction:column-reverse;justify-content:flex-end}dt{font-size:14px;line-height:1.35}dd{margin:0;font:600 32px/1.1 "Space Grotesk",Inter,sans-serif;font-variant-numeric:tabular-nums}
+.keys-ctl{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center}.keys-ctl p{flex:1 1 200px;margin:0;font-size:15px;line-height:1.4;min-height:2.8em;display:flex;align-items:center}
+figcaption{font-size:14px;line-height:1.45;margin-top:12px}
+
+.probs{border-top:1px solid var(--line);margin-top:30px}
+.probs>div{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:6px 48px;padding:22px 0;border-bottom:1px solid var(--line)}
+.probs p{margin:6px 0 0;color:var(--soft)}.probs .fix{margin:0;color:var(--ink)}
+
+.stack{display:grid;gap:14px}
+.stack div{display:grid;grid-template-columns:minmax(0,340px) minmax(0,1fr);gap:4px 28px;align-items:center}
+.stack b{display:block;font-weight:600}.stack small{display:block;font-size:14px;line-height:1.4;color:var(--soft)}
+.stack i{display:flex;align-items:center;gap:10px;font-style:normal;font-weight:600;white-space:nowrap}
+.stack i::before{content:"";height:34px;width:calc((100% - 74px)*var(--w)/22);background:var(--bar)}
+.stack .base i::before{background:var(--base)}
+.stack hr{width:100%;border:0;border-top:1px solid var(--line);margin:6px 0}
+
+.nums{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 40px;margin:0 0 30px}
+.nums div{border-top:4px solid var(--bar);padding-top:14px;display:block}
+.nums dd{font-size:clamp(38px,5vw,56px);color:var(--link)}.nums dt{font-size:16px;margin-top:6px}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px 40px;margin-top:26px}
+.two h3{margin-bottom:10px}.two p{color:var(--soft)}.two>div{display:flex;flex-direction:column}
+pre{margin:0 0 14px;padding:16px;background:var(--bg);border:1px solid var(--line);overflow-x:auto;font-size:14px;line-height:1.6}
+
+.next{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:28px;border:1px solid #7f98f5}
+.next a{padding:20px;text-decoration:none;display:block}.next a+a{border-inline-start:1px solid #7f98f5}
+.next b{display:block;font:600 20px/1.2 "Space Grotesk",Inter,sans-serif;text-decoration:underline;text-underline-offset:4px;margin-bottom:8px}
+.next a:hover{background:#0d33ba}
+.status{margin:28px 0 0;max-width:74ch}
+footer{padding-block:22px;display:flex;flex-wrap:wrap;gap:6px 24px;font-size:15px;color:var(--soft)}footer span{margin-inline-end:auto}
+@media(max-width:860px){.hero,.two{grid-template-columns:minmax(0,1fr)}.next{grid-template-columns:repeat(2,minmax(0,1fr))}.next a:nth-child(3){border-inline-start:0}.next a:nth-child(n+3){border-top:1px solid #7f98f5}}
+@media(max-width:640px){.top{gap:4px 16px;font-size:15px}.top b{flex:1 0 100%}.probs>div,.stack div,.next{grid-template-columns:minmax(0,1fr)}.nums{grid-template-columns:minmax(0,1fr)}.next a+a{border-inline-start:0;border-top:1px solid #7f98f5}pre{font-size:12.5px;padding:12px}.stack i::before{height:24px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+<header class="blue">
+<div class="top"><b><svg xmlns="http://www.w3.org/2000/svg" viewBox="4 60 192 80" width="192" height="80" aria-hidden="true">
+
+<g fill="#fff">
+<defs>
+<mask id="a-body" maskUnits="userSpaceOnUse" x="0" y="40" width="200" height="120">
+<rect x="0" y="40" width="200" height="120" fill="#fff"/>
+<g fill="#000"><rect x="72" y="60" width="4" height="60"/><rect x="86" y="60" width="4" height="60"/><rect x="100" y="60" width="4" height="60"/><rect x="114" y="60" width="4" height="60"/><rect x="128" y="60" width="4" height="60"/></g>
+<path d="M154 94 L157 74 L166 91 Z" fill="#000" stroke="#000" stroke-width="4" stroke-linejoin="round"/>
+<path d="M148 90 Q176 88 192 118 Q170 124 148 120 Z" fill="#000" stroke="#000" stroke-width="4" stroke-linejoin="round"/>
+</mask>
+<mask id="a-ear" maskUnits="userSpaceOnUse" x="0" y="40" width="200" height="120">
+<rect x="0" y="40" width="200" height="120" fill="#fff"/>
+<path d="M148 90 Q176 88 192 118 Q170 124 148 120 Z" fill="#000" stroke="#000" stroke-width="4" stroke-linejoin="round"/>
+</mask>
+<mask id="a-head" maskUnits="userSpaceOnUse" x="0" y="40" width="200" height="120">
+<rect x="0" y="40" width="200" height="120" fill="#fff"/>
+<g fill="#000"><circle cx="170" cy="103" r="3.5"/></g>
+</mask>
+</defs>
+<g mask="url(#a-body)">
+<path d="M44 102 Q24 112 8 132 L13 135 Q30 124 46 116 Z"/>
+<rect x="52" y="110" width="16" height="26" rx="4"/><rect x="134" y="110" width="16" height="26" rx="4"/>
+<path d="M38 120 A62 56 0 0 1 162 120 Z"/>
+</g>
+<path d="M154 94 L157 74 L166 91 Z" mask="url(#a-ear)"/>
+<path d="M148 90 Q176 88 192 118 Q170 124 148 120 Z" mask="url(#a-head)"/>
+</g>
+</svg> BaltaDB</b><a href="{{ pathto('documentation') }}">Documentation</a><a href="{{ pathto('doxygen/index.html', 1) }}">API</a><a href="{{ pathto('contributing') }}">Contribute</a><a href="https://github.com/wmilek/baltadb">GitHub</a></div>
+<div class="hero">
+<div>
+<h1>An embedded database for Zephyr</h1>
+<p class="lead">BaltaDB keeps a device's settings, records, files and logs in flash memory. Every change is atomic: after a power cut, the data is either as it was before the change or as it is after it, never in between.</p>
+<p class="acts"><a href="#start">Get started</a><a href="{{ pathto('documentation') }}">Read the documentation</a></p>
+</div>
+<figure>
+<div class="keys"><svg id="keys" viewBox="0 0 320 240" role="img" aria-label="Grid of 768 stored keys, some already rewritten and the rest still at their old value"></svg><div class="cut" id="cut" style="top:64.6%"><span>Power cut</span></div></div>
+<dl><div><dt>keys with their new value</dt><dd id="kn">122</dd></div><div><dt>keys with their old value</dt><dd id="ko">646</dd></div><div><dt>keys half-written</dt><dd>0</dd></div></dl>
+<div class="keys-ctl"><button type="button" id="power">Turn the power on</button><p id="msg" aria-live="polite">The power failed during a rewrite.</p></div>
+<figcaption>Animation of our power-cut test. It opens on the result of a real run in the simulator: 768 keys, every fourth one being rewritten.</figcaption>
+</figure>
+</div>
+</header>
+<main>
+<section>
+<h2>What goes wrong with flash, and what BaltaDB does about it</h2>
+<div class="probs">
+<div><div><h3>Flash is a peculiar medium</h3><p>It erases only in large blocks, an erase is slow, and every block wears out.</p></div><p class="fix">A wear-leveled UBI volume takes care of erase blocks, wear and bad blocks. A power cut leaves the old version of an object or the new one, never a mix.</p></div>
+<div><div><h3>Fixed partitions stay fixed</h3><p>A busy region wears out first, and resizing one after shipping means a migration.</p></div><p class="fix">All data lives in one shared pool. Data structures grow and shrink inside it, instead of in regions fixed at design time.</p></div>
+<div><div><h3>Security comes late</h3><p>It is often added at the end of a project, when the storage format is already set.</p></div><p class="fix">UBI authenticates its metadata with a key from PSA Crypto. A product provisions its own key.</p></div>
+<div><div><h3>There is no plan for migration</h3><p>Nobody thinks about moving to a new format until the devices are in the field.</p></div><p class="fix">Each application keeps one versioned superblock. Newer firmware adds structures to it. Older firmware refuses a store it does not understand, and writes nothing.</p></div>
+</div>
+</section>
+<section class="zone">
+<h2>The whole database takes 23.3 KB of flash</h2>
+<p class="under">You describe your data the way you would in RAM, as a hash map of records or a log of events, and BaltaDB makes it persistent. Your firmware links only the layers it uses.</p>
+<div class="stack">
+<div><span><b>kvdb and blobfs</b><small>named key-value stores, and files for Zephyr's file system API</small></span><i style="--w:4">4.0 KB</i></div>
+<div><span><b>kvhash and logring</b><small>a hash map, and a log that drops its oldest entries</small></span><i style="--w:6.8">6.8 KB</i></div>
+<div><span><b>Root registry</b><small>finds each application's data after a reboot</small></span><i style="--w:1">1.0 KB</i></div>
+<div><span><b>blob_db</b><small>objects with permanent ids, and atomic changes</small></span><i style="--w:11.5">11.5 KB</i></div>
+<hr>
+<div class="base"><span><b>UBI volume</b><small>wear leveling, from the zephyr-ubi project</small></span><i style="--w:22">22.0 KB</i></div>
+<div class="base"><span><b>PSA Crypto</b><small>from Mbed TLS, shared with the rest of your firmware</small></span><i style="--w:14.1">14.1 KB</i></div>
+</div>
+<p class="under" style="margin:28px 0 0">Measured on the nRF5340 with every layer enabled (<a href="https://github.com/wmilek/baltadb/blob/main/app_footprint/RESULTS.md">full breakdown</a>). The two lower layers come on top of the 23.3 KB, and a raw flash partition can replace both. RAM is fixed at build time and depends mostly on the erase block size of your flash.</p>
+</section>
+<section>
+<h2>Measured on real boards</h2>
+<p class="under">On an nRF52840 DK, with the data in its external flash chip. Results for the nRF5340 DK and the Seeed XIAO nRF52840 are in the repository too.</p>
+<dl class="nums">
+<div><dd>0.5 ms</dd><dt>to read a 32-byte object (<a href="https://github.com/wmilek/baltadb/blob/main/app_perf_blob_db/RESULTS.md">storage benchmark</a>)</dt></div>
+<div><dd>1.4 ms</dd><dt>to update it, safe against a power cut (same benchmark)</dt></div>
+<div><dd>14.8 ms</dd><dt>to find a card among 8&nbsp;000 people and decide whether to open the door (<a href="https://github.com/wmilek/baltadb/blob/main/app_cbor_persondb/RESULTS.md">example application</a>)</dt></div>
+</dl>
+<div class="two">
+<div><h3>Tested for power cuts</h3><p>The test suite has 338 test cases. Some of them stop one storage operation at a different byte each time, restart, and check that every object is still whole.</p></div>
+<div><h3>Not on your board yet?</h3><p>All our boards have Nordic chips. If you have another one, <a href="{{ pathto('contributing') }}">run the power-cut test on it</a> and send us the log.</p></div>
+</div>
+</section>
+<section class="zone" id="start">
+<h2>Get started</h2>
+<div class="two">
+<div><h3>Try it on your PC</h3>
+<pre><code>west init -m https://github.com/wmilek/baltadb \
+    --mr main my-workspace
+cd my-workspace
+west update
+west build -b native_sim baltadb/app
+./build/zephyr/zephyr.exe --flash=/tmp/blob.bin</code></pre>
+<p>You need Linux and a <a href="https://docs.zephyrproject.org/latest/develop/getting_started/index.html">Zephyr development environment</a>. Run the last line again, and the program finds the data from its previous run.</p></div>
+<div><h3>Save a setting</h3>
+<pre><code>kvdb_t db;
+
+blob_db_mount();
+rootreg_init();
+
+kvdb_open(&amp;db, "config", NULL);
+kvdb_set(&amp;db, "wifi.ssid", "home", 4);</code></pre>
+<p>Every call returns 0 or a negative errno. When <code>kvdb_set()</code> returns 0, the value is safely in flash. The <a href="https://github.com/wmilek/baltadb#basic-usage">README</a> shows how to build your own data model.</p></div>
+</div>
+</section>
+<section class="blue">
+<h2>Where to go next</h2>
+<div class="next">
+<a href="{{ pathto('application_model') }}"><b>Build an application</b>How to lay out your data so that it survives upgrades and downgrades.</a>
+<a href="{{ pathto('architecture') }}"><b>Read the design</b>How the layers fit together, and what each one promises.</a>
+<a href="{{ pathto('doxygen/index.html', 1) }}"><b>Look up the API</b>Every public function, with its return codes.</a>
+<a href="{{ pathto('contributing') }}"><b>Contribute</b>Run a test on your board, build an application, or bring a problem.</a>
+</div>
+<p class="status"><strong>BaltaDB is in active development.</strong> It has not shipped in a product yet, and its format on flash can still change.</p>
+</section>
+</main>
+<footer><span>Open source under Apache-2.0</span><a href="https://github.com/wmilek/baltadb">Source code</a><a href="https://github.com/wmilek/baltadb/discussions">Discussions</a><a href="https://github.com/wmilek/baltadb/issues">Issues</a></footer>
+<script>
+{
+// The grid replays app_perf_kvdb: generation g rewrites every key with index % 4 == g % 4, in order.
+// It opens on a real simulator run that was cut after 122 of the 192 keys due in generation 3.
+const $ = id => document.getElementById(id), KEYS = 768, DUE = 192, REWRITE_MS = 3000;
+const OLD = '#5c7df2', NEW = '#fff', still = matchMedia('(prefers-reduced-motion: reduce)');
+let g = 3, n = 122, on = false, last = 0, wait = 0;
+$('keys').innerHTML = Array.from({length: KEYS}, (_, i) =>
+  `<rect x="${i % 32 * 10 + 1}" y="${Math.floor(i / 32) * 10 + 1}" width="8" height="8" fill="${OLD}"/>`).join('');
+const cells = $('keys').children, key = k => g % 4 + 4 * k;
+const paint = (from, to) => {
+  for (let k = from; k < to; k++) cells[key(k)].setAttribute('fill', NEW);
+  $('kn').textContent = to; $('ko').textContent = KEYS - to;
+};
+const nextGeneration = () => {
+  for (const c of cells) c.setAttribute('fill', OLD);
+  g++; n = 0; paint(0, 0);
+};
+const showCut = () => {
+  $('cut').hidden = on;
+  if (!on) $('cut').style.top = (Math.floor(key(n - 1) / 32) * 10 + 5) / 2.4 + '%';
+  $('power').textContent = on ? 'Cut the power' : 'Turn the power on';
+};
+const step = now => {
+  if (!on) return;
+  const dt = Math.min(now - last, 100); last = now;
+  if (n >= DUE) { if ((wait += dt) > 700) { wait = 0; nextGeneration(); $('msg').textContent = 'Rewriting every fourth key, about as fast as a real board.'; } }
+  else { const from = Math.floor(n); n = Math.min(DUE, n + dt * DUE / REWRITE_MS); paint(from, Math.floor(n)); }
+  requestAnimationFrame(step);
+};
+$('power').addEventListener('click', () => {
+  on = !on;
+  if (on) {
+    $('msg').textContent = 'Every key is whole, so the rewrite is finished from where it stopped.';
+    if (still.matches) { paint(0, DUE); n = DUE; } else { last = performance.now(); requestAnimationFrame(step); }
+  } else {
+    if (still.matches) { nextGeneration(); n = 1 + Math.floor(Math.random() * (DUE - 1)); }
+    n = Math.max(1, Math.floor(n)); paint(0, n);
+    $('msg').textContent = n < DUE ? `The power failed after ${n} of ${DUE} keys.` : 'The power failed just after the last key.';
+  }
+  showCut();
+});
+paint(0, n); showCut();
+}
+</script>
+</body>
+</html>

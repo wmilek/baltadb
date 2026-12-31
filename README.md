@@ -6,7 +6,7 @@
 <a href="https://github.com/wmilek/baltadb/actions/workflows/docs.yml?query=branch%3Amain">
   <img alt="Documentation build" src="https://github.com/wmilek/baltadb/actions/workflows/docs.yml/badge.svg?branch=main">
 </a>
-<a href="https://wmilek.github.io/baltadb">
+<a href="https://wmilek.github.io/baltadb/documentation.html">
   <img alt="Documentation" src="https://img.shields.io/badge/documentation-3D578C?logo=sphinx&logoColor=white">
 </a>
 <a href="https://wmilek.github.io/baltadb/doxygen">
@@ -222,7 +222,7 @@ Then read, in this order:
 | [`samples/`](samples) | the smallest complete program per API |
 | [`app_cbor_persondb/`](app_cbor_persondb) | a real application on BaltaDB: fourteen practices, each with the failure it prevents |
 | [`doc/application_model.md`](doc/application_model.md) | how to design your own data model |
-| <https://wmilek.github.io/baltadb/> | the design documents, and the [API reference](https://wmilek.github.io/baltadb/doxygen/) |
+| <https://wmilek.github.io/baltadb/documentation.html> | the design documents, and the [API reference](https://wmilek.github.io/baltadb/doxygen/) |
 | [`doc/architecture.md`](doc/architecture.md) | the whole design, with a map of every document |
 
 The benchmarks (`app_perf_*`, each with hardware results in `RESULTS.md`), the
