@@ -654,6 +654,8 @@ intent protocol classify the same state as `POWER LOSS detected`,
 run the recovery verify (old-XOR-new per key), report the torn split,
 and roll the bump forward.
 
-To reproduce, cut power during the modify window right after the first
-`VERIFY PASS` of a rerun — but note that window is now **~2 s**, not the
-~11 s this note was written against.
+To reproduce, cut power during the modify window of a rerun. Since v1.1.0 it
+starts right after the first `WALK PASS`, because `count` and `walk` now run
+between the first `VERIFY PASS` and the rewrite. It lasts **~3 s** (3.2 s on the
+DK, 3.4 s on the XIAO), not the ~11 s this note was written against. Build
+without `FRESH_START`, or the next boot formats the store.
