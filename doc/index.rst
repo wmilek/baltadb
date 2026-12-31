@@ -65,9 +65,17 @@ Reading these pages
 - **Working on a layer** — *Design — contracts* states what each layer
   provides and what the layer above may rely on. *Design — implementation*
   explains how each part is built today, including what it does not do yet.
+- **Want to help?** — :doc:`contributing` has something for everyone, from
+  running a test on your own board to building an application.
 - **History** — *Design — proposals* records how the design got here. Each
   proposal states its status at the top; only what has been folded back into
   the contract and implementation documents is current.
+
+.. toctree::
+   :maxdepth: 1
+   :caption: Get involved
+
+   contributing
 
 .. toctree::
    :maxdepth: 1

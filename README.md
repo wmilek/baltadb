@@ -227,6 +227,12 @@ symbol, so a disabled one costs no flash and no RAM; the options are described
 in each `Kconfig` file. The tests run with
 `west twister -T baltadb -p native_sim`.
 
+## Contributing
+
+Do you have a Zephyr board? Run BaltaDB on it, cut the power, and send us the
+log. [The contributing page](https://wmilek.github.io/baltadb/contributing.html)
+explains how, and lists other ways to help. First-time contributors are welcome.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
