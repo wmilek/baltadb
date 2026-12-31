@@ -171,9 +171,15 @@ project. Some ideas:
 
 To start, put your application in its own folder next to `baltadb/` in the
 workspace you made above, and build it with `west build`. For simple
-key-value data, two calls are enough:
+key-value data, enable `CONFIG_BLOB_DB` and `CONFIG_BLOBDB_KVDB`, mount the
+store once, and use `kvdb`:
 
 ```c
+kvdb_t db;
+
+blob_db_mount();
+rootreg_init();
+
 kvdb_open(&db, "config", NULL);
 kvdb_set(&db, "wifi.ssid", "home", 4);
 ```
