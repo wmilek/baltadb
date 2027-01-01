@@ -105,6 +105,12 @@ int blob_db_keys_open(void)
 		return rc;
 	}
 	g_ikm = id;
+#if defined(CONFIG_BLOB_DB_KEY_BUILTIN) && defined(CONFIG_BLOB_DB_PROTECTED)
+	/* Once per open of the store: a protected build on the published key
+	 * must not reach a product unnoticed. */
+	LOG_WRN("data protection uses the built-in key, which is public: "
+		"set CONFIG_BLOB_DB_KEY_APP for a product");
+#endif
 	return 0;
 }
 

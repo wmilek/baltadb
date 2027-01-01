@@ -199,15 +199,17 @@ has to be right.** Nonce = `mount_salt(4) ‖ seq(8)`, stored in the slot:
   only skip values, never repeat them. The ceiling write can share the master
   write that raises the id ceiling. At a step of 1024 it adds one master
   replace per 1024 slot writes.
-- **`mount_salt`** is 32 random bits drawn with `psa_generate_random()` at
-  every mount. It covers the case the ceiling cannot: an attacker who restores
-  an older master, or the whole older image (rows 6 and 7), so that the device
-  resumes from an old ceiling and writes new plaintexts under nonces it has
-  used before. With the salt, a repeat needs that **and** a 2⁻³² collision on
-  the same mount. That way rollback, which cannot always be detected, does not
-  also become a confidentiality break. It is also why the master needs no MAC
-  for nonce safety: a forged master cannot pick the salt. It needs one for
-  other reasons (§4.8).
+- **`mount_salt`** is 32 random bits (31 as built) drawn with
+  `psa_generate_random()` at every mount. It covers the case the ceiling
+  cannot: an attacker who restores an older master, or the whole older image
+  (rows 6 and 7), so that the device resumes from an old ceiling and writes
+  new plaintexts under nonces it has used before. With the salt, a repeat
+  needs that **and** a 2⁻³² collision on the same mount. Repeating the
+  rollback adds the chances up: about n² / 2³³ over n forced mounts, or
+  n² / 2³² with 31 bits. That way rollback, which cannot always be detected,
+  does not by itself become a confidentiality break. It is also why the
+  master needs no MAC for nonce safety: a forged master cannot pick the salt.
+  It needs one for other reasons (§4.8).
 - **Rejected: deriving the nonce from the position** (bucket, generation,
   offset). It would save storing 12 B per slot. But a rolled-back bucket would
   have the device append new data at old (bucket, generation, offset) triples,

@@ -172,6 +172,10 @@ config BLOB_DB_PROTECT_AUTH
 	  Costs BLOB_DB_PROTECT_TAG_LEN bytes per slot and one CMAC per read
 	  and write.
 
+	  This holds against an attacker only with BLOB_DB_KEY_APP. With the
+	  default BLOB_DB_KEY_BUILTIN the key is public, so the tags detect
+	  damage and anyone can forge them; the build and every mount warn.
+
 config BLOB_DB_PROTECT_AEAD
 	bool "Encrypted and authenticated (AES-CCM per slot)"
 	select BLOB_DB_PROTECTED
@@ -184,6 +188,10 @@ config BLOB_DB_PROTECT_AEAD
 	  by compaction carries none, because its nonce derives from a random
 	  base that compaction writes into the bucket header. Costs BLOB_DB_PROTECT_TAG_LEN + 12 bytes per
 	  appended slot, BLOB_DB_PROTECT_TAG_LEN per compacted one.
+
+	  The data is confidential only with BLOB_DB_KEY_APP. With the
+	  default BLOB_DB_KEY_BUILTIN the key is public, so anyone can
+	  decrypt and forge slots; the build and every mount warn.
 
 endchoice
 
@@ -275,7 +283,9 @@ config BLOB_DB_KEY_BUILTIN
 	  a forged slot or header -- and BLOB_DB_PROTECT_AEAD only
 	  obfuscates. Fine for development and for products that only
 	  wanted UBI's wear-leveling; not for a threat model with an attacker
-	  who can read or write the flash.
+	  who can read or write the flash. A build that protects its data
+	  (BLOB_DB_PROTECT_AUTH or _AEAD) with this key gets a CMake warning,
+	  and a warning in the log at every mount.
 
 config BLOB_DB_KEY_APP
 	bool "Application-provisioned key"

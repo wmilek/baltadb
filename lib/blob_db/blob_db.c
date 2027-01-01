@@ -968,7 +968,9 @@ static int persist_next_id_hint(void)
  * for ids). Every record raises the ceiling (D14), so this rarely writes. If
  * an attacker rolls the master back, the device resumes at an old ceiling;
  * the per-open salt in front of the counter still keeps the nonces apart,
- * barring a 2^-31 match. */
+ * barring a 2^-31 match per pair of opens. Over n opens forced back to the
+ * same ceiling that adds up to about n^2 / 2^32 (doc/impl/l1_bucketlog.md
+ * §3.7); only the rollback anchor of phase 2 removes it. */
 static int seq_take(uint64_t *seq)
 {
 	if (st.seq >= st.seq_hint) {

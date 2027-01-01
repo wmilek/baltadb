@@ -469,14 +469,22 @@ salt `"blob_db/v1"` and info `label || store_uuid`: K_slot (CMAC or CCM) and
 K_meta (CMAC-128), volatile, derived at mount and destroyed at unmount. On UBI
 the same handle keys UBI under UBI's own labels. The uuid is drawn at every
 format, so a counter that starts again after a format starts under a new key.
+`erase_all` draws none: it restarts the id space under the same keys. Its
+buckets are erased, but a slot copied off the flash before the call still
+authenticates if it is written back, and it may then answer for a new blob
+that was given the same id. Only `blob_db_format()` retires old data.
 
 **Nonces** (AEAD; master-log proposal §6.2). An appended slot stores
 `salt(4) || LE64(seq)`. `seq` is a store-wide counter with a leading ceiling
 `seq_hint` in every master record, raised `BLOB_DB_SEQ_STEP` ahead before any
 value past the old one is used, exactly as `next_id_hint` (§13.1); mount
-resumes at the ceiling, and `erase_all` never lowers it. `salt` is 32 random
-bits per mount with bit 7 of its first byte clear, so a master rolled back to
-an old ceiling still gives distinct nonces. Compaction writes no master (D17):
+resumes at the ceiling, and `erase_all` never lowers it. `salt` is 4 bytes
+drawn at every mount with bit 7 of its first byte cleared, which leaves 31
+random bits. A master rolled back to an old ceiling therefore still gives
+distinct nonces unless two mounts draw the same salt: 2⁻³¹ for one pair, and
+about n² / 2³² over n mounts forced back to the same ceiling (1 % near 6 500,
+50 % near 55 000). A repeat discloses the XOR of two payloads; it forges
+nothing. Nothing in this phase refuses the rollback itself. Compaction writes no master (D17):
 it draws a random 96-bit `cbase` with bit 7 of byte 0 set, and a compacted
 slot at offset `off` uses `BE96(2^95 | ((c + off) mod 2^95))`, `c` being
 `cbase` read big-endian, so no compacted slot carries a nonce and none can

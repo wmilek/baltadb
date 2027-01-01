@@ -53,7 +53,7 @@ optional application hook, merged with UBI's state check.
 | # | Requirement | Consequence |
 |---|---|---|
 | R1 | Nothing `blob_db` returns as data was forged, changed, or taken from another id or another store | a tag per slot, with the id in the authenticated data and the store in the key |
-| R2 | In AEAD mode, data at rest is confidential | AES-CCM per slot, with a nonce that never repeats under one key, rollback included |
+| R2 | In AEAD mode, data at rest is confidential | AES-CCM per slot, with a nonce that never repeats under one key; after a master rollback, up to a salt collision (§3.3) |
 | R3 | `blob_db` does not depend on UBI's header MAC for R1 | its own metadata is authenticated; a displaced sector gives `-EIO`, never data, a reused id or an erased bucket (§3.6) |
 | R4 | The cost of a `get` stays bounded by one slot, not one bucket | the walk reads only clear headers; one crypto call per read (P2, contract R2) |
 | R5 | No new steady-state RAM | per-mount: one salt, one counter, three volatile PSA keys; nothing per blob or bucket (P3) |
@@ -113,9 +113,15 @@ K_meta   = HKDF-SHA256(IKM, salt "blob_db/v1", info "blob_db/meta/v1"      ‖ s
   the old one is used. Every master `blob_db` writes carries the current
   ceiling forward. It never writes the counter itself, for the reason
   `compact_commit()` gives for ids.
-- `mount_salt` is 32 random bits from `psa_generate_random()` at each mount.
-  If an attacker rolls back the master, the device resumes at an old ceiling,
-  and the salt still keeps the nonces distinct, barring a 2⁻³² collision.
+- `mount_salt` is 4 bytes from `psa_generate_random()` at each mount; as
+  built, 31 of its bits are random, because one marks compacted nonces
+  (`l1_bucketlog.md` §3.7). If an attacker rolls back the master, the device
+  resumes at an old ceiling, and the salt still keeps the nonces distinct,
+  barring a 2⁻³¹ collision between two mounts. That figure is per pair: an
+  attacker who forces n mounts back to the same ceiling finds a repeat with
+  probability about n² / 2³², which is 1 % near 6 500 mounts and 50 % near
+  55 000. A repeat discloses the XOR of two payloads and forges nothing.
+  Only the anchor of §3.8 refuses the rollback itself.
 - An **appended** slot stores its nonce: `mount_salt ‖ LE64(seq)`.
 - A **compacted** slot (§3.4) stores none. Its nonce is
   `cbase_salt ‖ LE64(cbase_seq + off)`, where `off` is the slot's byte offset
@@ -462,7 +468,12 @@ recorded in `doc/impl/l1_bucketlog.md` §3.2 (phase 0) and §3.6 (phase 1).
    what a format torn inside its header write leaves, where nothing can be
    lost. An unprotected store also honours a zeroed magic (erase_all's
    retirement mark). A protected store does not, since anyone can clear bits,
-   so its `erase_all` erases each bucket it retires.
+   so its `erase_all` erases each bucket it retires. `erase_all` keeps the
+   store uuid, and so the keys, while it restarts the id space: a slot
+   copied off the flash before the call still authenticates if it is written
+   back, and may then answer for a new blob that was given the same id. A
+   reset that must retire old data is `blob_db_format()`, which draws a new
+   uuid.
 5. **AUTH compaction** copies kept slots byte for byte, as §3.4 says, but
    drops a tombstone only after its tag verifies: a forged tombstone would
    otherwise let compaction delete a blob.

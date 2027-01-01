@@ -484,6 +484,13 @@ int blob_db_format(void);
  * consistent (ids are never reused, and the root invariant is repaired on
  * the next mount); rerun `erase_all` after the remount to finish the wipe.
  *
+ * In a protected store (`CONFIG_BLOB_DB_PROTECT_AUTH` or `_AEAD`) the retired
+ * buckets are erased, but the store keeps its keys. Data copied off the flash
+ * before the call still authenticates if someone writes it back, and because
+ * ids start again it can then be returned for a new blob with the same id.
+ * Where a reset must make old data unacceptable, use `blob_db_format()`,
+ * which gives the store new keys.
+ *
  * @retval 0        success
  * @retval -ENOSPC  no room to write a new master record; caller must
  *                  fall back to `blob_db_format()`
